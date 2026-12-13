@@ -889,16 +889,34 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         pair: &WalletServingReadPair,
         lookup: &mut TransactionStatus,
         source: Option<&crate::cold_transaction::ColdTransactionSource>,
+        speculative: Option<
+            tokio::task::JoinHandle<
+                Result<Option<zinder_core::RawTransactionBytes>, zinder_source::SourceError>,
+            >,
+        >,
     ) -> Result<(), QueryError> {
         if let (TxStatus::Mined(mined), Some(source)) = (&mut lookup.status, source)
             && mined.raw_transaction_bytes.is_none()
         {
-            let bytes = tokio::select! {
-                biased;
-                () = pair.reads_revoked() => return Err(pair.revoked_read_error()),
-                bytes = source.fetch(pair.canonical(), mined.location) => bytes?,
+            let bytes = match speculative {
+                Some(speculative) => tokio::select! {
+                    biased;
+                    () = pair.reads_revoked() => return Err(pair.revoked_read_error()),
+                    bytes = source.experiment_fetch_with_speculative(
+                        pair.canonical(),
+                        mined.location,
+                        speculative,
+                    ) => bytes?,
+                },
+                None => tokio::select! {
+                    biased;
+                    () = pair.reads_revoked() => return Err(pair.revoked_read_error()),
+                    bytes = source.fetch(pair.canonical(), mined.location) => bytes?,
+                },
             };
             mined.raw_transaction_bytes = Some(bytes);
+        } else if let Some(speculative) = speculative {
+            speculative.abort();
         }
         Ok(())
     }
@@ -1660,6 +1678,15 @@ where
         deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError> {
         serving_read::record("transaction_by_id", None, async {
+            let speculative = self
+                .cold_transactions
+                .as_deref()
+                .filter(|_| {
+                    std::env::var("ZODL_EXPERIMENT_SPECULATIVE_TX_FETCH")
+                        .is_ok_and(|value| value == "1")
+                })
+                .map(|source| source.experiment_speculative_raw(transaction_id));
+            let lookup_started = std::time::Instant::now();
             let canonical = serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let lookup =
                     Self::canonical_transaction(&pair, transaction_id, at_epoch_id).await?;
@@ -1671,8 +1698,14 @@ where
                     .map_err(|_| QueryError::CanonicalTransactionReadTimedOut)??,
                 None => canonical.await?,
             };
-            let fill =
-                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref());
+            metrics::histogram!("zodl_experiment_transaction_evidence_seconds")
+                .record(lookup_started.elapsed());
+            let fill = Self::fill_transaction_body(
+                &pair,
+                &mut lookup,
+                self.cold_transactions.as_deref(),
+                speculative,
+            );
             match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, fill)
                     .await

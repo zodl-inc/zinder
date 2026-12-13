@@ -135,6 +135,54 @@ impl ColdTransactionSource {
             .await
     }
 
+    /// Fork-only experiment: starts a non-verbose node read of `id` before
+    /// the store has resolved its location.
+    pub(crate) fn experiment_speculative_raw(
+        &self,
+        id: zinder_core::TransactionId,
+    ) -> tokio::task::JoinHandle<
+        Result<Option<zinder_core::RawTransactionBytes>, zinder_source::SourceError>,
+    > {
+        let node = self.node.clone();
+        tokio::spawn(async move { node.fetch_raw_transaction_bytes(id).await })
+    }
+
+    /// Fork-only experiment: uses the speculative bytes when they match the
+    /// digest committed at `location`, else fetches as usual.
+    pub(crate) async fn experiment_fetch_with_speculative(
+        &self,
+        reader: &dyn CanonicalReader,
+        location: TransactionLocation,
+        speculative: tokio::task::JoinHandle<
+            Result<Option<zinder_core::RawTransactionBytes>, zinder_source::SourceError>,
+        >,
+    ) -> Result<Vec<u8>, QueryError> {
+        let mined = MinedTransactionDigest::from_location(location)?;
+        if let Some(bytes) = self.reads.cached_transaction(&mined) {
+            speculative.abort();
+            return Ok(bytes.to_vec());
+        }
+        let waited = std::time::Instant::now();
+        let used = match speculative.await {
+            Ok(Ok(Some(raw)))
+                if zinder_core::SerializedBytesDigest::from_serialized_bytes(raw.as_slice())
+                    == mined.serialized_bytes_digest =>
+            {
+                Some(raw.as_slice().to_vec())
+            }
+            _ => None,
+        };
+        metrics::histogram!(
+            "zodl_experiment_speculative_transaction_wait_seconds",
+            "outcome" => if used.is_some() { "used" } else { "fallback" }
+        )
+        .record(waited.elapsed());
+        match used {
+            Some(bytes) => Ok(bytes),
+            None => self.fetch(reader, location).await,
+        }
+    }
+
     /// Returns the verified mined bytes at `location` charged to `kind`.
     pub(crate) async fn fetch_with_kind(
         &self,
