@@ -8,7 +8,12 @@ mod projector_control;
 pub mod recovery;
 
 use std::{
-    ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf, process::ExitCode, sync::Arc,
+    ffi::OsString,
+    net::SocketAddr,
+    num::NonZeroU32,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -1799,20 +1804,27 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
     async fn catch_up(
         &mut self,
     ) -> Result<Option<zinder_proto::v1::ingest::CanonicalWriterFence>, ProjectorError> {
+        let started = Instant::now();
         let mut secondary = self.canonical.take()?;
-        let (secondary, caught_up) = tokio::task::spawn_blocking(move || {
+        let (secondary, caught_up, blocking) = tokio::task::spawn_blocking(move || {
+            let inner = Instant::now();
             let caught_up = secondary.try_catch_up_following();
-            (secondary, caught_up)
+            (secondary, caught_up, inner.elapsed())
         })
         .await?;
         self.canonical.restore(secondary);
+        metrics::histogram!("zodl_experiment_projector_converge_step_seconds", "step" => "catch_up_blocking").record(blocking);
+        metrics::histogram!("zodl_experiment_projector_converge_step_seconds", "step" => "catch_up_total").record(started.elapsed());
         Ok(Some(expected_writer_fence(caught_up?.after())))
     }
 
     async fn writer_status(
         &mut self,
     ) -> Result<zinder_proto::v1::ingest::CanonicalWriterStatusResponse, ProjectorError> {
-        Ok(self.control.writer_status().await?)
+        let started = Instant::now();
+        let status = self.control.writer_status().await;
+        metrics::histogram!("zodl_experiment_projector_converge_step_seconds", "step" => "writer_status").record(started.elapsed());
+        Ok(status?)
     }
 
     fn writer_busy(&self, error: &ProjectorError) -> bool {

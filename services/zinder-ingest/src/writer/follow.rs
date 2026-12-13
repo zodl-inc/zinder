@@ -2256,6 +2256,39 @@ pub(crate) struct PreparedLiveBlock {
     pub(crate) derived_subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
 }
 
+/// Fork-only experiment: records the wall time between successive marks.
+struct ExperimentStepTimer {
+    last: std::time::Instant,
+    pending: Option<&'static str>,
+}
+
+impl ExperimentStepTimer {
+    fn new() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            pending: None,
+        }
+    }
+
+    fn step(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        if let Some(previous) = self.pending.replace(name) {
+            metrics::histogram!("zodl_experiment_live_prepare_step_seconds", "step" => previous)
+                .record(now - self.last);
+        }
+        self.last = now;
+    }
+}
+
+impl Drop for ExperimentStepTimer {
+    fn drop(&mut self) {
+        if let Some(previous) = self.pending.take() {
+            metrics::histogram!("zodl_experiment_live_prepare_step_seconds", "step" => previous)
+                .record(self.last.elapsed());
+        }
+    }
+}
+
 pub(crate) fn prepare_live_block(
     source_block: &SourceBlock,
     predecessor_checkpoint: &CommitmentTreeCheckpoint,
@@ -2263,20 +2296,25 @@ pub(crate) fn prepare_live_block(
     network_upgrade_activations: &NetworkUpgradeActivations,
     raw_blob_retention: zinder_store::RawBlobRetention,
 ) -> Result<PreparedLiveBlock, CanonicalFollowError> {
+    let mut __mark = ExperimentStepTimer::new();
     let height = source_block.height;
+    __mark.step("retention");
     let prepared = prepare_canonical_block_for_retention(
         source_block,
         network_upgrade_activations,
         raw_blob_retention,
     )
     .map_err(|source| CanonicalFollowError::BlockConstruction { height, source })?;
+    __mark.step("commitments");
     let commitments = compact_block_commitments(&prepared)?;
+    __mark.step("frontier_load");
     let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
         predecessor_checkpoint.block_id.height,
         &predecessor_checkpoint.frontiers,
         network_upgrade_activations,
     )
     .map_err(|source| CanonicalFollowError::CommitmentTreeState { height, source })?;
+    __mark.step("append_commitments");
     accumulator
         .append_block_commitments(
             height,
@@ -2285,6 +2323,7 @@ pub(crate) fn prepare_live_block(
             &commitments.ironwood,
         )
         .map_err(|source| CanonicalFollowError::CommitmentTreeState { height, source })?;
+    __mark.step("position");
     let mut running_tree_sizes =
         CommitmentTreeSizes::from_tip_metadata(predecessor_checkpoint.tip_metadata());
     let positioned = position_canonical_block(prepared, &mut running_tree_sizes)
@@ -2298,6 +2337,7 @@ pub(crate) fn prepare_live_block(
         });
     }
     let block_id = BlockId::new(height, source_block.hash);
+    __mark.step("derived_frontiers");
     let derived_checkpoint = CommitmentTreeCheckpoint::new(
         block_id,
         source_block.block_time_seconds,
@@ -2305,14 +2345,17 @@ pub(crate) fn prepare_live_block(
             .validated_frontiers()
             .map_err(|source| CanonicalFollowError::CommitmentTreeState { height, source })?,
     );
+    __mark.step("compare");
     if let Some(component) = differing_checkpoint_component(&derived_checkpoint, source_checkpoint)
     {
         return Err(CanonicalFollowError::SourceCheckpointMismatch { height, component });
     }
+    __mark.step("subtree_ranges");
     let subtree_root_ranges = live_subtree_root_ranges(
         predecessor_checkpoint.tip_metadata(),
         positioned.tip_metadata,
     )?;
+    __mark.step("derived_roots");
     Ok(PreparedLiveBlock {
         block: canonical_build_block(positioned, Some(derived_checkpoint)),
         block_id,

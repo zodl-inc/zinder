@@ -929,6 +929,7 @@ pub struct WalletServingPairPublisher {
     /// Refreshes as soon as the writer announces a commit.
     chain_event_wake: ChainEventWake,
     wallet_projection_wake: ChainEventWake,
+    experiment_publications: u64,
     #[cfg(test)]
     candidate_preparations: CandidatePreparationCounts,
     #[cfg(test)]
@@ -982,6 +983,7 @@ impl WalletServingPairPublisher {
             visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
             chain_event_wake: ChainEventWake::none(),
             wallet_projection_wake: ChainEventWake::none(),
+            experiment_publications: 0,
             #[cfg(test)]
             candidate_preparations: CandidatePreparationCounts::default(),
             #[cfg(test)]
@@ -1054,15 +1056,24 @@ impl WalletServingPairPublisher {
                 .writer_attestation
                 .refresh_interval(self.config.catchup_interval);
             loop {
-                tokio::select! {
+                let trigger = tokio::select! {
                     () = cancel.cancelled() => break,
-                    () = tokio::time::sleep(refresh_interval) => {}
-                    () = missing_table_file_reported(signals.as_deref()) => {}
-                    () = self.chain_event_wake.announced() => {}
-                    () = self.wallet_projection_wake.announced() => {}
-                    () = self.writer_attestation.stale_deadline().passed() => {}
-                }
+                    () = tokio::time::sleep(refresh_interval) => "timer",
+                    () = missing_table_file_reported(signals.as_deref()) => "missing_table",
+                    () = self.chain_event_wake.announced() => "chain_event",
+                    () = self.wallet_projection_wake.announced() => "wallet_wake",
+                    () = self.writer_attestation.stale_deadline().passed() => "stale",
+                };
+                let started = Instant::now();
+                let publications = self.experiment_publications;
                 self.refresh_within_staleness_ceiling().await;
+                let published = if self.experiment_publications != publications {
+                    "published"
+                } else {
+                    "none"
+                };
+                metrics::histogram!("zodl_experiment_reader_refresh_seconds", "trigger" => trigger, "outcome" => published)
+                    .record(started.elapsed());
             }
             self.end_generation_wait("interrupted");
             serving_runtime_drained.cancelled().await;
@@ -1783,6 +1794,23 @@ impl WalletServingPairPublisher {
         generation: usize,
         writer_status: &CanonicalWriterStatusResponse,
     ) -> Result<(), WalletServingPairError> {
+        let started = Instant::now();
+        let outcome = self
+            .publish_candidate_inner(generation, writer_status)
+            .await;
+        metrics::histogram!("zodl_experiment_reader_step_seconds", "step" => "publish")
+            .record(started.elapsed());
+        if outcome.is_ok() {
+            self.experiment_publications = self.experiment_publications.wrapping_add(1);
+        }
+        outcome
+    }
+
+    async fn publish_candidate_inner(
+        &mut self,
+        generation: usize,
+        writer_status: &CanonicalWriterStatusResponse,
+    ) -> Result<(), WalletServingPairError> {
         let state = std::mem::replace(
             &mut self.generations[generation].state,
             SecondaryGenerationState::Vacant,
@@ -2340,8 +2368,15 @@ impl CanonicalFenceProbe for CandidatePairFenceProbe<'_> {
     type Error = WalletServingPairError;
 
     async fn catch_up(&mut self) -> Result<Option<CanonicalWriterFence>, WalletServingPairError> {
+        let started = Instant::now();
         self.publisher.prepare_candidate(self.generation).await?;
-        match self.publisher.catch_up_candidate(self.generation).await? {
+        metrics::histogram!("zodl_experiment_reader_step_seconds", "step" => "prepare_candidate")
+            .record(started.elapsed());
+        let started = Instant::now();
+        let caught_up = self.publisher.catch_up_candidate(self.generation).await;
+        metrics::histogram!("zodl_experiment_reader_step_seconds", "step" => "catch_up_candidate")
+            .record(started.elapsed());
+        match caught_up? {
             Ok(()) => {
                 self.last_outcome = WalletServingConvergence::ReplicaBehind;
                 let source = self.publisher.candidate_wallet_source(self.generation)?;
@@ -2358,7 +2393,11 @@ impl CanonicalFenceProbe for CandidatePairFenceProbe<'_> {
     async fn writer_status(
         &mut self,
     ) -> Result<CanonicalWriterStatusResponse, WalletServingPairError> {
-        self.publisher.writer_status.fetch().await
+        let started = Instant::now();
+        let status = self.publisher.writer_status.fetch().await;
+        metrics::histogram!("zodl_experiment_reader_step_seconds", "step" => "converge_writer_status")
+            .record(started.elapsed());
+        status
     }
 
     /// A wallet projection transition the projector announces is the one the

@@ -227,10 +227,12 @@ impl RocksDbCanonicalStore {
             &prepared.encoded_event,
         );
         batch.put(STORE_CONTROL_KEY, &prepared.encoded_control);
+        // Fork-only experiment: the same durable write, split into the batch
+        // write and its log sync so each is timed; both finish before return.
         let mut write_options = WriteOptions::default();
         write_options.disable_wal(false);
-        write_options.set_sync(true);
         super::crash_point("canonical.live_commit.before_atomic_write");
+        let write_started = std::time::Instant::now();
         self.bounded_open
             .db
             .write_opt(&batch, &write_options)
@@ -240,6 +242,17 @@ impl RocksDbCanonicalStore {
                     source,
                 },
             )?;
+        metrics::histogram!("zodl_experiment_canonical_commit_step_seconds", "step" => "write")
+            .record(write_started.elapsed());
+        let sync_started = std::time::Instant::now();
+        self.bounded_open.db.flush_wal(true).map_err(|source| {
+            CanonicalStoreError::LiveCommitWriteOutcomeUnknown {
+                path: self.bounded_open.db.path().to_path_buf(),
+                source,
+            }
+        })?;
+        metrics::histogram!("zodl_experiment_canonical_commit_step_seconds", "step" => "wal_sync")
+            .record(sync_started.elapsed());
         super::crash_point("canonical.live_commit.after_atomic_write");
         let mut candidate_sealed_segments = self.sealed_segments.clone();
         candidate_sealed_segments.extend(prepared.newly_sealed_entries.iter().cloned());
