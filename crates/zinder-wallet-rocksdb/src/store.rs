@@ -792,6 +792,7 @@ impl RocksDbWalletStore {
         )
         .map_err(|source| RocksDbWalletError::rocksdb("ready open", source))?;
         require_exact_open_column_families(&bounded_open.db)?;
+        experiment_warm_wallet_table_readers(&bounded_open.db);
         let control = decode_only_control(&bounded_open)?;
         let ready_evidence = ready_evidence_from_control(&control, &store_path, expected_network)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&bounded_open);
@@ -1840,7 +1841,43 @@ fn point_lookup_table_options(block_cache: &Cache, block_size: usize) -> BlockBa
     table.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
     table.set_partition_filters(true);
     table.set_pin_top_level_index_and_filter(true);
+    // Fork-only experiment: pin every index and filter partition of a table
+    // reader in the block cache while the reader is open.
+    if experiment_pins_wallet_partitions() {
+        table.set_partition_pinning_tier(rust_rocksdb::BlockBasedPinningTier::All);
+    }
     table
+}
+
+/// Fork-only experiment switch, read from the process environment.
+fn experiment_pins_wallet_partitions() -> bool {
+    std::env::var("ZINDER_EXPERIMENT_WALLET_PIN_PARTITIONS").is_ok_and(|value| value == "1")
+}
+
+/// Fork-only experiment: opens the table reader of every live file once, so
+/// its pinned partitions load at open instead of on first use.
+fn experiment_warm_wallet_table_readers(db: &rust_rocksdb::DB) {
+    if !experiment_pins_wallet_partitions() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let Ok(files) = db.live_files() else {
+        return;
+    };
+    let mut opened = 0_usize;
+    for file in &files {
+        if let (Some(cf), Some(key)) = (
+            db.cf_handle(&file.column_family_name),
+            file.start_key.as_ref(),
+        ) {
+            let _ = db.get_pinned_cf(&cf, key);
+            opened += 1;
+        }
+    }
+    eprintln!(
+        "experiment_wallet_table_readers_warmed files={opened} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 fn unfiltered_table_options(block_cache: &Cache, block_size: usize) -> BlockBasedOptions {
