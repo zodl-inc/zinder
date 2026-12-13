@@ -1275,7 +1275,9 @@ fn apply_next_wallet_transition(
         NextWalletTransition::ApplyOne(event) => {
             let replay_range = event.committed_range();
             require_bounded_reconciliation_replay(replay_range)?;
+            let replay_open_started = Instant::now();
             let replay_rows = canonical.scan_canonical_replay_range(replay_range)?;
+            record_transition_step(TransitionStep::ReplayOpen, replay_open_started.elapsed());
             wallet.apply_canonical_event_range_cancellable(
                 wallet_source,
                 *event,
@@ -1299,7 +1301,9 @@ fn apply_next_wallet_transition(
                 transition_fence.visible_tip(),
             )?;
             require_bounded_reconciliation_replay(replay_range)?;
+            let replay_open_started = Instant::now();
             let replay_rows = canonical.scan_canonical_replay_range(replay_range)?;
+            record_transition_step(TransitionStep::ReplayOpen, replay_open_started.elapsed());
             wallet.reconcile_canonical_event_sequence_cancellable(
                 wallet_source,
                 events,
@@ -1314,7 +1318,14 @@ fn apply_next_wallet_transition(
         }
     };
     match transition_result {
-        Ok(()) => wallet.record_resource_gauges(),
+        Ok(()) => {
+            if let Some(footprint) = wallet.last_transition_footprint() {
+                record_transition_footprint(&footprint);
+            }
+            let gauges_started = Instant::now();
+            wallet.record_resource_gauges();
+            record_transition_step(TransitionStep::ResourceGauges, gauges_started.elapsed());
+        }
         Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionTransitionCancelled)
             if cancel.is_cancelled() =>
         {
@@ -1377,6 +1388,64 @@ impl FollowingStage {
 fn record_following_stage(stage: FollowingStage, started: Instant) {
     metrics::histogram!(FOLLOWING_STAGE_DURATION_METRIC, "stage" => stage.as_str())
         .record(started.elapsed());
+}
+
+/// Histogram of the wall time of each step of one applied wallet transition.
+const TRANSITION_STEP_DURATION_METRIC: &str =
+    "zinder_projector_wallet_transition_step_duration_seconds";
+
+/// Histogram of the durable point reads one applied wallet transition made.
+const TRANSITION_POINT_READS_METRIC: &str = "zinder_projector_wallet_transition_point_reads";
+
+/// One step inside an applied wallet transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransitionStep {
+    /// Opening the canonical replay scan for the transition's range.
+    ReplayOpen,
+    /// Planning the transition, from its start until its write batch is
+    /// built, waiting on replay rows included.
+    Plan,
+    /// The part of planning spent waiting on canonical replay rows.
+    ReplayRead,
+    /// Re-reading the wallet control right before the write.
+    Admission,
+    /// The synchronous write of the batch.
+    Write,
+    /// Reading the published control back after the write.
+    Readback,
+    /// Sampling the wallet store's resource gauges after the transition.
+    ResourceGauges,
+}
+
+impl TransitionStep {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReplayOpen => "replay_open",
+            Self::Plan => "plan",
+            Self::ReplayRead => "replay_read",
+            Self::Admission => "admission",
+            Self::Write => "write",
+            Self::Readback => "readback",
+            Self::ResourceGauges => "resource_gauges",
+        }
+    }
+}
+
+fn record_transition_step(step: TransitionStep, elapsed: Duration) {
+    metrics::histogram!(TRANSITION_STEP_DURATION_METRIC, "step" => step.as_str()).record(elapsed);
+}
+
+fn record_transition_footprint(footprint: &zinder_wallet_rocksdb::WalletTransitionFootprint) {
+    record_transition_step(TransitionStep::Plan, footprint.plan_duration);
+    record_transition_step(TransitionStep::ReplayRead, footprint.replay_read_duration);
+    record_transition_step(TransitionStep::Admission, footprint.admission_duration);
+    record_transition_step(TransitionStep::Write, footprint.write_duration);
+    record_transition_step(TransitionStep::Readback, footprint.readback_duration);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a histogram of point reads needs no precision beyond 2^53"
+    )]
+    metrics::histogram!(TRANSITION_POINT_READS_METRIC).record(footprint.durable_point_reads as f64);
 }
 
 /// The settled tip and creation time of the epoch a transition results in.
@@ -2499,6 +2568,37 @@ mod tests {
                     "zinder_projector_following_stage_duration_seconds_count{{stage=\"{stage}\"}} 1"
                 )),
                 "missing {stage} in {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn transition_steps_record_their_wall_time_by_step() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let steps = [
+            TransitionStep::ReplayOpen,
+            TransitionStep::Plan,
+            TransitionStep::ReplayRead,
+            TransitionStep::Admission,
+            TransitionStep::Write,
+            TransitionStep::Readback,
+            TransitionStep::ResourceGauges,
+        ];
+        metrics::with_local_recorder(&recorder, || {
+            for step in steps {
+                record_transition_step(step, Duration::from_millis(1));
+            }
+        });
+        let rendered = handle.render();
+        for step in steps {
+            assert!(
+                rendered.contains(&format!(
+                    "zinder_projector_wallet_transition_step_duration_seconds_count{{step=\"{}\"}} 1",
+                    step.as_str()
+                )),
+                "missing {} in {rendered}",
+                step.as_str()
             );
         }
     }
