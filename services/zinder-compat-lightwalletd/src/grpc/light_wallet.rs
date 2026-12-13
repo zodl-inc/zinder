@@ -250,6 +250,25 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
     ) -> Result<Option<CanonicalTransactionRead>, Status> {
         let view = served_view(&reader)?;
         let span = tracing::Span::current();
+        // Fork-only experiment: start the node body read while the store
+        // resolves the location and digest; the bytes are used only if they
+        // match the digest the store returns.
+        let speculative = if !reader.is_postgres()
+            && std::env::var("ZODL_EXPERIMENT_SPECULATIVE_TX_FETCH").is_ok_and(|value| value == "1")
+        {
+            match self.query_api.schedule_node(&view).await {
+                Ok(node) => {
+                    let node = node.clone();
+                    Some(tokio::spawn(async move {
+                        node.fetch_raw_transaction_bytes(id).await
+                    }))
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let evidence_started = std::time::Instant::now();
         let evidence_outcome = if reader.is_postgres() {
             timeout_at(deadline, forwarded_transaction_evidence(&reader, id))
                 .await
@@ -268,13 +287,39 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         let evidence = evidence.map_err(|error| {
             Status::unavailable(format!("transaction evidence read failed: {error}"))
         })??;
+        metrics::histogram!("zodl_experiment_transaction_evidence_seconds")
+            .record(evidence_started.elapsed());
         let reads = &self.query_api.reads;
         let resolved = match evidence {
             ForwardedTransactionEvidence::Mined(mined) => {
                 let height = u64::from(mined.location.block_height.value());
                 let bytes = timeout_at(deadline, async {
                     if let Some(bytes) = reads.cached_transaction(&mined) {
+                        if let Some(speculative) = &speculative {
+                            speculative.abort();
+                        }
                         return Ok(bytes);
+                    }
+                    if let Some(speculative) = speculative {
+                        let waited = std::time::Instant::now();
+                        let outcome = match speculative.await {
+                            Ok(Ok(Some(raw)))
+                                if zinder_core::SerializedBytesDigest::from_serialized_bytes(
+                                    raw.as_slice(),
+                                ) == mined.serialized_bytes_digest =>
+                            {
+                                Some(std::sync::Arc::<[u8]>::from(raw.as_slice()))
+                            }
+                            _ => None,
+                        };
+                        metrics::histogram!(
+                            "zodl_experiment_speculative_transaction_wait_seconds",
+                            "outcome" => if outcome.is_some() { "used" } else { "fallback" }
+                        )
+                        .record(waited.elapsed());
+                        if let Some(bytes) = outcome {
+                            return Ok(bytes);
+                        }
                     }
                     let node = self.query_api.schedule_node(&view).await?;
                     reads
@@ -296,7 +341,12 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                     height,
                 })
             }
-            ForwardedTransactionEvidence::Missing(miss) => CanonicalTransactionRead::Missing(miss),
+            ForwardedTransactionEvidence::Missing(miss) => {
+                if let Some(speculative) = speculative {
+                    speculative.abort();
+                }
+                CanonicalTransactionRead::Missing(miss)
+            }
         };
         Ok(Some(resolved))
     }
