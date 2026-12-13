@@ -892,8 +892,11 @@ fn explicit_multi_chunk_prune_recovers_after_interruption_reopen_and_resume()
 #[tokio::test]
 async fn live_commits_advance_the_canonical_event_head_subscription()
 -> Result<(), Box<dyn std::error::Error>> {
-    let chain =
-        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
+    let chain = with_coinbase(
+        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4),
+        4,
+        0x41,
+    )?;
     let activations = zinder_testkit::sample_regtest_upgrade_activations();
     let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
         &zinder_testkit::CanonicalBaseline::new(&chain).through(zinder_core::BlockHeight::new(3)),
@@ -918,9 +921,13 @@ async fn live_commits_advance_the_canonical_event_head_subscription()
     assert_eq!(advanced, Some(appended.chain_event_sequence()));
     assert!(appended.chain_event_sequence() > before);
 
-    let fork = chain
-        .fork_at(zinder_core::BlockHeight::new(4))?
-        .extend_blocks(1);
+    let fork = with_coinbase(
+        chain
+            .fork_at(zinder_core::BlockHeight::new(4))?
+            .extend_blocks(1),
+        4,
+        0x42,
+    )?;
     let replaced = writer.replace_live_blocks(&fork, zinder_core::BlockHeight::new(4))?;
     let advanced = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -954,4 +961,27 @@ async fn a_dropped_store_ends_its_canonical_event_head_subscriptions()
     .await?;
     assert_eq!(ended, None);
     Ok(())
+}
+
+/// Adds a coinbase transaction to the block at `height`, which a replacement
+/// needs to archive the block it displaces.
+fn with_coinbase(
+    chain: zinder_testkit::ChainFixture,
+    height: u32,
+    marker: u8,
+) -> Result<zinder_testkit::ChainFixture, Box<dyn std::error::Error>> {
+    let block = chain
+        .block_at(zinder_core::BlockHeight::new(height))
+        .ok_or("the fixture chain has no block at the coinbase height")?;
+    let (block_height, block_hash) = (block.height, block.hash);
+    let mut transaction_id = [marker; 32];
+    transaction_id[..4].copy_from_slice(&height.to_le_bytes());
+    Ok(
+        chain.with_transaction_rows(zinder_testkit::FixtureTransactionRows::coinbase(
+            zinder_core::TransactionId::from_bytes(transaction_id),
+            block_height,
+            block_hash,
+            [marker],
+        )),
+    )
 }
