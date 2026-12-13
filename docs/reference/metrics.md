@@ -162,8 +162,9 @@ tip reaches readers along separate paths:
 
 - The chain-event stream, from `event_sent` to `event_received`, lets the
   compatibility runtime end its `GetMempoolStream` responses at a tip change.
-- The projector polls the writer's `EventPage` on its own 250-millisecond timer,
-  so `projector_applied` does not wait for `event_received`.
+- The projector polls the writer's `EventPage` on its own timer,
+  `projector.follow.poll_interval_ms` (250 milliseconds by default), so
+  `projector_applied` does not wait for `event_received`.
 - A wallet-serving reader publishes a pair only once the projector has applied
   the commit, so its `reader_published` follows `projector_applied`.
 - A light-wallet reader refreshes its canonical secondary on its own timer and
