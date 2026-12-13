@@ -1851,7 +1851,7 @@ fn point_lookup_table_options(block_cache: &Cache, block_size: usize) -> BlockBa
 
 /// Fork-only experiment switch, read from the process environment.
 fn experiment_pins_wallet_partitions() -> bool {
-    std::env::var("ZINDER_EXPERIMENT_WALLET_PIN_PARTITIONS").is_ok_and(|value| value == "1")
+    std::env::var("ZODL_EXPERIMENT_WALLET_PIN_PARTITIONS").is_ok_and(|value| value == "1")
 }
 
 /// Fork-only experiment: opens the table reader of every live file once, so
