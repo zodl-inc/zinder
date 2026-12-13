@@ -2422,10 +2422,16 @@ mod tests {
         assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 
         let started = tokio::time::Instant::now();
-        assert!(control.next_command_or_poll(&cancel).await?.is_none());
+        assert!(
+            control
+                .next_command_or_poll(&cancel, poll_interval)
+                .await?
+                .is_none()
+        );
         assert_eq!(
             started.elapsed(),
-                "without a newer commit the wait lasts the poll interval"
+            poll_interval,
+            "without a newer commit the wait lasts the poll interval"
         );
         Ok(())
     }
