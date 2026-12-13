@@ -38,6 +38,7 @@ use crate::{
     source_recovery::{
         SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
     },
+    source_tip_wake::{SourceTipWake, source_tip_announced},
     subtree_verification::SubtreeVerificationObservation,
     writer::construction::{
         canonical_build_block, compact_block_commitments, first_differing_subtree_root,
@@ -61,6 +62,9 @@ pub struct CanonicalFollowConfig {
     /// Maximum wall time for one source request.
     pub request_timeout: Duration,
     /// Delay before re-observing an unchanged tip.
+    ///
+    /// With [`Self::source_tip_wake`], the fallback for a node tip change
+    /// the wake does not announce.
     pub poll_interval: Duration,
     /// Maximum ready lag from the latest atomic source observation.
     pub lag_threshold_blocks: u64,
@@ -93,6 +97,10 @@ pub struct CanonicalFollowConfig {
     /// bodies do not reach the store's recovery floor. `None` skips the
     /// check, for sources that report no storage mode.
     pub retained_history_check_interval: Option<Duration>,
+    /// Ends the wait at the tip before the poll interval passes when the
+    /// node announces a new tip. The announcement only starts the next tip
+    /// observation. `None` waits for the poll interval alone.
+    pub source_tip_wake: Option<SourceTipWake>,
 }
 
 impl CanonicalFollowConfig {
@@ -282,6 +290,9 @@ where
                 biased;
                 () = self.cancel.cancelled() => return AtTipWaitOutcome::Cancelled,
                 () = &mut poll_sleep => return AtTipWaitOutcome::PollDue,
+                () = source_tip_announced(self.config.source_tip_wake.as_ref()) => {
+                    return AtTipWaitOutcome::PollDue;
+                }
                 hydration_changed = wait_for_mempool_hydration_change(mempool_hydration_changes) => {
                     apply_mempool_hydration_change(
                         hydration_changed,
