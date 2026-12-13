@@ -2243,7 +2243,7 @@ mod tests {
     use super::{
         CANONICAL_CONTROL_EVENT_PAGE_EVENTS, CanonicalBlockFactsSequenceDigest,
         CanonicalFenceConvergencePolicy, CanonicalFenceLag, CanonicalFenceProbe, ChainEventWake,
-        FOLLOW_POLL_INTERVAL, FollowingConvergence, FollowingFenceProbe, FollowingReadiness,
+        FollowingConvergence, FollowingFenceProbe, FollowingReadiness,
         NextWalletTransition, ProjectorControlTasks, ProjectorError, RetainedEventPageValidation,
         WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
         converge_without_deadline_exit, encode_zinder_native_chain_name, expected_writer_fence,
@@ -2411,14 +2411,26 @@ mod tests {
         event_sequences.send_replace(1);
 
         let started = tokio::time::Instant::now();
-        assert!(control.next_command_or_poll(&cancel).await?.is_none());
+        let poll_interval =
+            std::time::Duration::from_millis(super::config::DEFAULT_FOLLOW_POLL_INTERVAL_MS);
+        assert!(
+            control
+                .next_command_or_poll(&cancel, poll_interval)
+                .await?
+                .is_none()
+        );
         assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 
         let started = tokio::time::Instant::now();
-        assert!(control.next_command_or_poll(&cancel).await?.is_none());
+        assert!(
+            control
+                .next_command_or_poll(&cancel, poll_interval)
+                .await?
+                .is_none()
+        );
         assert_eq!(
             started.elapsed(),
-            FOLLOW_POLL_INTERVAL,
+            poll_interval,
             "without a newer commit the wait lasts the poll interval"
         );
         Ok(())
