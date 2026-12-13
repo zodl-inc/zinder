@@ -175,6 +175,7 @@ impl RocksDbCanonicalStore {
             }
         })?;
         self.ready_evidence = prepared.ready_evidence;
+        self.announce_canonical_event_head();
         Ok((self, prepared.outcome))
     }
 }

@@ -886,3 +886,72 @@ fn explicit_multi_chunk_prune_recovers_after_interruption_reopen_and_resume()
     );
     Ok(())
 }
+
+/// A live append and a live replacement each advance the visible
+/// chain-event sequence that a head subscription taken before them waits on.
+#[tokio::test]
+async fn live_commits_advance_the_canonical_event_head_subscription()
+-> Result<(), Box<dyn std::error::Error>> {
+    let chain =
+        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
+    let activations = zinder_testkit::sample_regtest_upgrade_activations();
+    let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+        &zinder_testkit::CanonicalBaseline::new(&chain).through(zinder_core::BlockHeight::new(3)),
+        &activations,
+    )?;
+    let mut head = writer.canonical_primary()?.subscribe_canonical_event_head();
+    let before = head.current_head_sequence();
+    assert_eq!(
+        before,
+        writer
+            .canonical_primary()?
+            .event_fence()
+            .chain_event_sequence()
+    );
+
+    let appended = writer.append_live_block(&chain)?;
+    let advanced = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        head.wait_for_advance_past(before),
+    )
+    .await?;
+    assert_eq!(advanced, Some(appended.chain_event_sequence()));
+    assert!(appended.chain_event_sequence() > before);
+
+    let fork = chain
+        .fork_at(zinder_core::BlockHeight::new(4))?
+        .extend_blocks(1);
+    let replaced = writer.replace_live_blocks(&fork, zinder_core::BlockHeight::new(4))?;
+    let advanced = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        head.wait_for_advance_past(appended.chain_event_sequence()),
+    )
+    .await?;
+    assert_eq!(advanced, Some(replaced.chain_event_sequence()));
+    Ok(())
+}
+
+/// A subscription ends once the store handle that issued it is dropped, so
+/// a waiter falls back to reading the history again.
+#[tokio::test]
+async fn a_dropped_store_ends_its_canonical_event_head_subscriptions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let chain =
+        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(2);
+    let activations = zinder_testkit::sample_regtest_upgrade_activations();
+    let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+        &zinder_testkit::CanonicalBaseline::new(&chain),
+        &activations,
+    )?;
+    let mut head = writer.canonical_primary()?.subscribe_canonical_event_head();
+    let before = head.current_head_sequence();
+    drop(writer.take_canonical_primary()?);
+
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        head.wait_for_advance_past(before),
+    )
+    .await?;
+    assert_eq!(ended, None);
+    Ok(())
+}
