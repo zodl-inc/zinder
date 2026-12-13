@@ -101,6 +101,12 @@ impl IngestControlFixture {
         self.service.set_mempool_events(events);
     }
 
+    /// Replaces the events each new `VisibleChainEvents` stream sends, in
+    /// order, before it stays open without further events.
+    pub fn set_chain_events(&self, events: &[wallet::ChainEventEnvelope]) {
+        self.service.set_chain_events(events);
+    }
+
     /// Controls a deterministic error returned by the mempool transaction RPC.
     pub fn set_mempool_transaction_error(&self, transaction_error: Option<Status>) {
         self.service
@@ -148,6 +154,7 @@ pub struct IngestControlFixtureService {
     snapshot_error: Arc<Mutex<Option<Status>>>,
     mempool_entries: Arc<Mutex<Vec<wallet::MempoolEntry>>>,
     mempool_events: Arc<Mutex<Vec<wallet::MempoolEventEnvelope>>>,
+    chain_events: Arc<Mutex<Vec<wallet::ChainEventEnvelope>>>,
     mempool_transaction_error: Arc<Mutex<Option<Status>>>,
     reorg_window_exceeded: Arc<Mutex<Option<ops::ReorgWindowExceededDetail>>>,
     upstream_not_ready: Arc<Mutex<Option<ops::UpstreamNotReadyDetail>>>,
@@ -165,6 +172,7 @@ impl IngestControlFixtureService {
             snapshot_error: Arc::new(Mutex::new(None)),
             mempool_entries: Arc::new(Mutex::new(Vec::new())),
             mempool_events: Arc::new(Mutex::new(Vec::new())),
+            chain_events: Arc::new(Mutex::new(Vec::new())),
             mempool_transaction_error: Arc::new(Mutex::new(None)),
             reorg_window_exceeded: Arc::new(Mutex::new(None)),
             upstream_not_ready: Arc::new(Mutex::new(None)),
@@ -205,6 +213,12 @@ impl IngestControlFixtureService {
     /// before it stays open without further events.
     pub fn set_mempool_events(&self, events: &[wallet::MempoolEventEnvelope]) {
         *self.mempool_events.lock() = events.to_vec();
+    }
+
+    /// Replaces the events each new `VisibleChainEvents` stream sends, in
+    /// order, before it stays open without further events.
+    pub fn set_chain_events(&self, events: &[wallet::ChainEventEnvelope]) {
+        *self.chain_events.lock() = events.to_vec();
     }
 
     /// Controls a deterministic error returned by the mempool transaction RPC.
@@ -284,7 +298,14 @@ impl IngestControl for IngestControlFixtureService {
         &self,
         _request: Request<wallet::EventStreamStart>,
     ) -> Result<Response<Self::VisibleChainEventsStream>, Status> {
-        Ok(Response::new(Box::pin(tokio_stream::empty())))
+        let events = self.chain_events.lock().clone();
+        if events.is_empty() {
+            return Ok(Response::new(Box::pin(tokio_stream::empty())));
+        }
+        Ok(Response::new(Box::pin(tokio_stream::StreamExt::chain(
+            tokio_stream::iter(events.into_iter().map(Ok)),
+            tokio_stream::pending(),
+        ))))
     }
 
     async fn mempool_snapshot(
