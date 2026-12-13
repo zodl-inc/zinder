@@ -1739,7 +1739,7 @@ impl WalletServingPairPublisher {
             if experiment_parallel_catch_up() {
                 let SecondaryPairCandidate {
                     canonical, wallet
-                } = &mut candidate;
+                } = &mut *candidate;
                 let (canonical_outcome, wallet_outcome) = std::thread::scope(|scope| {
                     let canonical_task = scope.spawn(|| {
                         let started = Instant::now();

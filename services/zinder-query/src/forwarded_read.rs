@@ -996,9 +996,27 @@ impl ForwardedReadLimit {
             Err(cached) => return Ok(cached),
         };
         let location = mined.location;
-        let outcome = node
-            .fetch_mined_transaction_bytes(location.transaction_id)
-            .await;
+        let started = Instant::now();
+        let outcome = if experiment_raw_transaction_reads() {
+            node.fetch_raw_transaction_bytes(location.transaction_id)
+                .await
+                .map(|bytes| {
+                    bytes.map(|bytes| {
+                        (
+                            zinder_core::BlockId::new(location.block_height, location.block_hash),
+                            bytes.as_slice().to_vec(),
+                        )
+                    })
+                })
+        } else {
+            node.fetch_mined_transaction_bytes(location.transaction_id)
+                .await
+        };
+        metrics::histogram!(
+            "zodl_experiment_mined_transaction_fetch_seconds",
+            "raw" => if experiment_raw_transaction_reads() { "1" } else { "0" }
+        )
+        .record(started.elapsed());
         drop(slot);
         if let Err(error) = &outcome
             && error.upstream_classification() == SourceFailureClass::NodeRateLimited
@@ -1051,6 +1069,16 @@ impl ForwardedReadLimit {
             }
         }
     }
+}
+
+/// Fork-only experiment: read a mined transaction body with a non-verbose
+/// `getrawtransaction`. The digest check below still binds the bytes to the
+/// indexed transaction; its location comes from the served view.
+fn experiment_raw_transaction_reads() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ZODL_EXPERIMENT_RAW_TRANSACTION_READS").is_ok_and(|value| value == "1")
+    })
 }
 
 #[cfg(test)]

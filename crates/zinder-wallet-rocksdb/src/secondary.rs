@@ -132,6 +132,7 @@ impl RocksDbWalletSecondary {
                 RocksDbWalletError::rocksdb("initial wallet secondary catch-up", source)
             })?;
         require_exact_open_column_families(&bounded_open.db)?;
+        super::store::experiment_warm_table_readers(&bounded_open.db, "reader");
         let control = decode_only_control(&bounded_open)?;
         let ready_evidence =
             ready_evidence_from_control(&control, &primary_path, expected_network)?;

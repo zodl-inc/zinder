@@ -792,6 +792,7 @@ impl RocksDbWalletStore {
         )
         .map_err(|source| RocksDbWalletError::rocksdb("ready open", source))?;
         require_exact_open_column_families(&bounded_open.db)?;
+        experiment_warm_table_readers(&bounded_open.db, "projector");
         let control = decode_only_control(&bounded_open)?;
         let ready_evidence = ready_evidence_from_control(&control, &store_path, expected_network)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&bounded_open);
@@ -6579,4 +6580,59 @@ mod tests {
         ));
         Ok(())
     }
+}
+
+/// Fork-only experiment: with `ZODL_EXPERIMENT_WALLET_WARM_TABLE_READERS=1`,
+/// opens the table reader of every live file once on the first open of
+/// `site` in this process, on eight threads, so index and filter blocks enter
+/// the block cache before the first live read instead of during it. Nothing
+/// is pinned: the blocks stay evictable.
+pub(crate) fn experiment_warm_table_readers(db: &rust_rocksdb::DB, site: &'static str) {
+    static PROJECTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static READER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !std::env::var("ZODL_EXPERIMENT_WALLET_WARM_TABLE_READERS").is_ok_and(|value| value == "1") {
+        return;
+    }
+    let done = if site == "projector" {
+        &PROJECTOR
+    } else {
+        &READER
+    };
+    if done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let Ok(files) = db.live_files() else {
+        return;
+    };
+    let opened = std::sync::atomic::AtomicUsize::new(0);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(file) = files.get(index) else {
+                        break;
+                    };
+                    if let (Some(cf), Some(start), Some(end)) = (
+                        db.cf_handle(&file.column_family_name),
+                        file.start_key.as_ref(),
+                        file.end_key.as_ref(),
+                    ) {
+                        let _ = db.get_pinned_cf(&cf, start);
+                        let _ = db.get_pinned_cf(&cf, end);
+                        opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let elapsed = started.elapsed();
+    metrics::histogram!("zodl_experiment_wallet_warm_seconds", "site" => site).record(elapsed);
+    eprintln!(
+        "experiment_wallet_table_readers_warmed site={site} files={} elapsed_ms={}",
+        opened.load(std::sync::atomic::Ordering::Relaxed),
+        elapsed.as_millis()
+    );
 }

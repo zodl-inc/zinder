@@ -109,6 +109,19 @@ const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_
 /// read per this many addresses instead of one per address, and the bound
 /// keeps one request from taking more than this many blocking-pool threads.
 const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 16;
+
+/// Fork-only experiment: `ZODL_EXPERIMENT_UTXO_FIRST_READ_CONCURRENCY`
+/// overrides [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`].
+fn experiment_address_utxo_first_read_concurrency() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("ZODL_EXPERIMENT_UTXO_FIRST_READ_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| (1..=256).contains(value))
+            .unwrap_or(ADDRESS_UTXO_FIRST_READ_CONCURRENCY)
+    })
+}
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
 ///
 /// The stream remembers each id it sent so it can skip repeats, and that set
@@ -2435,7 +2448,7 @@ impl AddressUtxoMerge {
         let replies = {
             let mut firsts = std::pin::pin!(futures_util::StreamExt::buffered(
                 stream::iter(reads),
-                ADDRESS_UTXO_FIRST_READ_CONCURRENCY,
+                experiment_address_utxo_first_read_concurrency(),
             ));
             let mut replies = Vec::with_capacity(address_count);
             while let Some(first) = firsts.next().await {
