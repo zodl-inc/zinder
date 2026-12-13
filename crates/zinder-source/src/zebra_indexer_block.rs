@@ -139,7 +139,7 @@ impl ZebraIndexerBlockSource {
                 .increment(1);
             return None;
         }
-        let wire_hash = zinder_core::wire::encode_rpc_block_hash_bytes(&tip.hash);
+        let wire_hash = zinder_core::wire::encode_rpc_block_hash_bytes(tip.hash);
         let data = self
             .pushed
             .recent
