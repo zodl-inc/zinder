@@ -485,11 +485,20 @@ impl ZebraJsonRpcSource {
         }
         let block_id = BlockId::new(height, response_hash);
         let block_time_seconds = tree_state.time;
+        let _ = zinder_core::experiment_take_root_derivations();
+        let decode_started = Instant::now();
         let frontiers = decode_zebra_commitment_tree_frontiers(
             tree_state,
             height,
             network_upgrade_activations,
         )?;
+        metrics::histogram!("zodl_experiment_tree_state_decode_seconds")
+            .record(decode_started.elapsed());
+        let (root_count, root_nanos) = zinder_core::experiment_take_root_derivations();
+        metrics::counter!("zodl_experiment_root_derivations_total", "site" => "source")
+            .increment(root_count);
+        metrics::histogram!("zodl_experiment_root_derivation_seconds", "site" => "source")
+            .record(std::time::Duration::from_nanos(root_nanos));
 
         Ok(CommitmentTreeCheckpoint::new(
             block_id,

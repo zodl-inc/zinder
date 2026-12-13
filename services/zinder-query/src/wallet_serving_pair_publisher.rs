@@ -1736,9 +1736,45 @@ impl WalletServingPairPublisher {
         };
         let started_at = Instant::now();
         let candidate_task_outcome = tokio::task::spawn_blocking(move || {
-            candidate.canonical.try_catch_up()?;
-            candidate.wallet.try_catch_up()?;
+            if experiment_parallel_catch_up() {
+                let SecondaryPairCandidate {
+                    canonical, wallet
+                } = &mut candidate;
+                let (canonical_outcome, wallet_outcome) = std::thread::scope(|scope| {
+                    let canonical_task = scope.spawn(|| {
+                        let started = Instant::now();
+                        let outcome = canonical.try_catch_up();
+                        metrics::histogram!("zodl_experiment_reader_catch_up_seconds", "store" => "canonical")
+                            .record(started.elapsed());
+                        outcome
+                    });
+                    let started = Instant::now();
+                    let wallet_outcome = wallet.try_catch_up();
+                    metrics::histogram!("zodl_experiment_reader_catch_up_seconds", "store" => "wallet")
+                        .record(started.elapsed());
+                    (canonical_task.join(), wallet_outcome)
+                });
+                match canonical_outcome {
+                    Ok(outcome) => {
+                        outcome?;
+                    }
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+                wallet_outcome?;
+            } else {
+                let started = Instant::now();
+                candidate.canonical.try_catch_up()?;
+                metrics::histogram!("zodl_experiment_reader_catch_up_seconds", "store" => "canonical")
+                    .record(started.elapsed());
+                let started = Instant::now();
+                candidate.wallet.try_catch_up()?;
+                metrics::histogram!("zodl_experiment_reader_catch_up_seconds", "store" => "wallet")
+                    .record(started.elapsed());
+            }
+            let started = Instant::now();
             let convergence = candidate_convergence(&candidate)?;
+            metrics::histogram!("zodl_experiment_reader_catch_up_seconds", "store" => "convergence")
+                .record(started.elapsed());
             Ok::<_, WalletServingPairError>((candidate, convergence))
         })
         .await;
@@ -2138,6 +2174,13 @@ enum SecondaryGenerationState {
         lease: GenerationLease<WalletServingReadPair>,
         readers: PublishedReaders,
     },
+}
+
+fn experiment_parallel_catch_up() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ZODL_EXPERIMENT_PARALLEL_CATCHUP").is_ok_and(|value| value == "1")
+    })
 }
 
 struct SecondaryPairCandidate {

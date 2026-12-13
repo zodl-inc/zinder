@@ -2289,6 +2289,13 @@ impl Drop for ExperimentStepTimer {
     }
 }
 
+fn experiment_record_root_derivations(site: &'static str) {
+    let (count, nanos) = zinder_core::experiment_take_root_derivations();
+    metrics::counter!("zodl_experiment_root_derivations_total", "site" => site).increment(count);
+    metrics::histogram!("zodl_experiment_root_derivation_seconds", "site" => site)
+        .record(std::time::Duration::from_nanos(nanos));
+}
+
 pub(crate) fn prepare_live_block(
     source_block: &SourceBlock,
     predecessor_checkpoint: &CommitmentTreeCheckpoint,
@@ -2338,6 +2345,7 @@ pub(crate) fn prepare_live_block(
     }
     let block_id = BlockId::new(height, source_block.hash);
     __mark.step("derived_frontiers");
+    let _ = zinder_core::experiment_take_root_derivations();
     let derived_checkpoint = CommitmentTreeCheckpoint::new(
         block_id,
         source_block.block_time_seconds,
@@ -2345,6 +2353,7 @@ pub(crate) fn prepare_live_block(
             .validated_frontiers()
             .map_err(|source| CanonicalFollowError::CommitmentTreeState { height, source })?,
     );
+    experiment_record_root_derivations("prepare");
     __mark.step("compare");
     if let Some(component) = differing_checkpoint_component(&derived_checkpoint, source_checkpoint)
     {

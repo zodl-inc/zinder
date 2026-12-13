@@ -76,7 +76,7 @@ pub use commitment_tree_codec::{
     BlockCommitmentBatchInput, CommitmentTreeAccumulator, CommitmentTreeAccumulatorError,
     CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontierValidationError,
     CommitmentTreeFrontiers, CommitmentTreeFrontiersError, CommitmentTreeSnapshot,
-    MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
+    MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES, experiment_take_root_derivations,
 };
 pub use compact_scan::{CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers};
 pub use displaced_block::{

@@ -317,7 +317,36 @@ where
 {
     #[cfg(test)]
     ROOT_COMPUTATIONS.set(ROOT_COMPUTATIONS.get().saturating_add(1));
-    frontier.root()
+    let started = std::time::Instant::now();
+    let root = frontier.root();
+    let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    EXPERIMENT_ROOT_DERIVATIONS.with(|cell| {
+        let (count, nanos) = cell.get();
+        cell.set((count.saturating_add(1), nanos.saturating_add(elapsed)));
+    });
+    root
+}
+
+#[cfg(feature = "commitment-tree-codec")]
+thread_local! {
+    static EXPERIMENT_ROOT_DERIVATIONS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Experiment only: returns and resets this thread's root derivation count and
+/// time in nanoseconds.
+#[doc(hidden)]
+#[cfg(feature = "commitment-tree-codec")]
+pub fn experiment_take_root_derivations() -> (u64, u64) {
+    EXPERIMENT_ROOT_DERIVATIONS.with(|cell| cell.replace((0, 0)))
+}
+
+#[cfg(feature = "commitment-tree-codec")]
+fn experiment_shared_root_memo() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ZODL_EXPERIMENT_SHARED_ROOT_MEMO").is_ok_and(|value| value == "1")
+    })
 }
 
 /// Returns the root of canonical `final_state_bytes`, deriving it only when
@@ -345,6 +374,14 @@ fn with_frontier_root_memo<T>(access: impl FnOnce(&mut FrontierRootMemo) -> T) -
     thread_local! {
         static FRONTIER_ROOT_MEMO: std::cell::RefCell<FrontierRootMemo> =
             const { std::cell::RefCell::new(FrontierRootMemo::new()) };
+    }
+    if experiment_shared_root_memo() {
+        static SHARED_FRONTIER_ROOT_MEMO: std::sync::Mutex<FrontierRootMemo> =
+            std::sync::Mutex::new(FrontierRootMemo::new());
+        let mut memo = SHARED_FRONTIER_ROOT_MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        return access(&mut memo);
     }
     FRONTIER_ROOT_MEMO.with_borrow_mut(access)
 }
