@@ -26,7 +26,7 @@ use zinder_core::{
     Network, NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange,
 };
 use zinder_proto::external::zebra_indexer_rpc::{
-    BlockAndHash, BlockRequest, indexer_client::IndexerClient,
+    BlockAndHash, BlockRequest, NonFinalizedStateChangeRequest, indexer_client::IndexerClient,
 };
 
 use crate::{
@@ -78,9 +78,94 @@ pub struct ZebraIndexerBlockSource {
     request_permits: Arc<Semaphore>,
     queued_requests: Arc<AtomicU64>,
     active_requests: Arc<AtomicU64>,
+    pushed: Arc<ExperimentPushedBlocks>,
+}
+
+/// Fork-only experiment: blocks the node pushed on `NonFinalizedStateChange`,
+/// served to `fetch_block_at` for the tip `tip_id` just observed.
+#[derive(Default)]
+struct ExperimentPushedBlocks {
+    started: std::sync::Once,
+    recent: parking_lot::Mutex<std::collections::VecDeque<(Vec<u8>, Vec<u8>)>>,
+    last_tip: parking_lot::Mutex<Option<BlockId>>,
+}
+
+const EXPERIMENT_PUSHED_BLOCKS_KEPT: usize = 32;
+
+fn experiment_pushed_blocks_enabled() -> bool {
+    std::env::var("ZODL_EXPERIMENT_PUSHED_BLOCKS").is_ok_and(|value| value == "1")
 }
 
 impl ZebraIndexerBlockSource {
+    fn experiment_start_push(&self) {
+        if !experiment_pushed_blocks_enabled() {
+            return;
+        }
+        let pushed = Arc::clone(&self.pushed);
+        let channel = self.channel.clone();
+        pushed.clone().started.call_once(move || {
+            tokio::spawn(async move {
+                loop {
+                    let mut client = IndexerClient::new(channel.clone());
+                    if let Ok(response) = client
+                        .non_finalized_state_change(Request::new(NonFinalizedStateChangeRequest {
+                            chain_tip_hashes: Vec::new(),
+                        }))
+                        .await
+                    {
+                        let mut stream = response.into_inner();
+                        while let Ok(Some(block)) = stream.message().await {
+                            let mut recent = pushed.recent.lock();
+                            recent.push_back((block.hash, block.data));
+                            while recent.len() > EXPERIMENT_PUSHED_BLOCKS_KEPT {
+                                recent.pop_front();
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+        });
+    }
+
+    /// The pushed block of the tip `tip_id` last reported at `height`, if any.
+    fn experiment_pushed_block_at(&self, height: BlockHeight) -> Option<SourceBlock> {
+        if !experiment_pushed_blocks_enabled() {
+            return None;
+        }
+        let tip = (*self.pushed.last_tip.lock())?;
+        if tip.height != height {
+            metrics::counter!("zodl_experiment_pushed_block_lookups_total", "outcome" => "not_tip")
+                .increment(1);
+            return None;
+        }
+        let wire_hash = zinder_core::wire::encode_rpc_block_hash_bytes(&tip.hash);
+        let data = self
+            .pushed
+            .recent
+            .lock()
+            .iter()
+            .rev()
+            .find(|(hash, _)| hash.as_slice() == wire_hash)
+            .map(|(_, data)| data.clone());
+        let Some(data) = data else {
+            metrics::counter!("zodl_experiment_pushed_block_lookups_total", "outcome" => "miss")
+                .increment(1);
+            return None;
+        };
+        match SourceBlock::from_raw_block_bytes(self.network, height, data) {
+            Ok(block) if block.hash == tip.hash => {
+                metrics::counter!("zodl_experiment_pushed_block_lookups_total", "outcome" => "hit")
+                    .increment(1);
+                Some(block)
+            }
+            _ => {
+                metrics::counter!("zodl_experiment_pushed_block_lookups_total", "outcome" => "mismatch").increment(1);
+                None
+            }
+        }
+    }
+
     /// Reads the recommended fee from this endpoint's JSON-RPC control plane.
     pub async fn standard_fee(&self) -> Result<zinder_core::StandardFee, SourceError> {
         crate::TransactionBroadcaster::standard_fee(&self.control_plane).await
@@ -164,6 +249,7 @@ impl ZebraIndexerBlockSource {
             request_permits: Arc::new(Semaphore::new(max_in_flight_requests)),
             queued_requests: Arc::new(AtomicU64::new(0)),
             active_requests: Arc::new(AtomicU64::new(0)),
+            pushed: Arc::new(ExperimentPushedBlocks::default()),
         }
     }
 
@@ -397,6 +483,10 @@ impl NodeSource for ZebraIndexerBlockSource {
     }
 
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+        self.experiment_start_push();
+        if let Some(block) = self.experiment_pushed_block_at(height) {
+            return Ok(block);
+        }
         self.fetch_indexer_block_at(height).await
     }
 
@@ -435,7 +525,10 @@ impl NodeSource for ZebraIndexerBlockSource {
     }
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        self.control_plane.tip_id().await
+        self.experiment_start_push();
+        let tip = self.control_plane.tip_id().await?;
+        *self.pushed.last_tip.lock() = Some(tip);
+        Ok(tip)
     }
 
     async fn probe_tip_id(&self) -> Result<BlockId, SourceError> {
