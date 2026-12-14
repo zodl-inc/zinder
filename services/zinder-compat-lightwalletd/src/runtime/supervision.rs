@@ -11,6 +11,8 @@ use super::light_wallet_serving::LightWalletServingError;
 pub(crate) struct WalletServingTasks {
     pub(crate) serving_pair_publisher: JoinHandle<Result<(), WalletServingPairTeardownError>>,
     pub(crate) wallet_projection_wake: JoinHandle<()>,
+    /// The canonical-only publisher behind `compat.chain_view_fast_publication`.
+    pub(crate) chain_view_publisher: Option<JoinHandle<Result<(), LightWalletServingError>>>,
     pub(crate) node_readiness_probe: JoinHandle<()>,
     pub(crate) forwarded_read_warnings: JoinHandle<()>,
     pub(crate) ingest_control_readiness_probe: JoinHandle<()>,
@@ -21,7 +23,12 @@ pub(crate) struct WalletServingTasks {
 
 impl WalletServingTasks {
     pub(crate) fn supervised(self) -> SupervisedTasks {
-        SupervisedTasks::new()
+        let tasks = SupervisedTasks::new();
+        let tasks = match self.chain_view_publisher {
+            Some(publisher) => tasks.with_fallible("chain-view publisher", publisher),
+            None => tasks,
+        };
+        tasks
             .with_fallible("serving-pair publisher", self.serving_pair_publisher)
             .with("wallet-projection wake", self.wallet_projection_wake)
             .with("node-readiness probe", self.node_readiness_probe)
@@ -181,6 +188,7 @@ mod tests {
                 || serving_readiness.publish_shutting_down(),
                 |runtime| {
                     WalletServingTasks {
+                        chain_view_publisher: None,
                         serving_pair_publisher: publisher_for(
                             "serving-pair publisher",
                             ended_task,
@@ -280,6 +288,7 @@ mod tests {
             )
         };
         let wallet_tasks = WalletServingTasks {
+            chain_view_publisher: None,
             serving_pair_publisher: tokio::spawn(async { Ok(()) }),
             wallet_projection_wake: tokio::spawn(async {}),
             node_readiness_probe: tokio::spawn(async {}),
