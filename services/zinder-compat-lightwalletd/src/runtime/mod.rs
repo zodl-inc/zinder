@@ -34,7 +34,7 @@ use crate::{
 
 pub use config::{
     CompatServing, LightwalletdConfig, LightwalletdConfigError, LightwalletdConfigOverrides,
-    PublicRoutes, lightwalletd_config_toml, load_lightwalletd_config,
+    PublicRoutes, TipPublication, lightwalletd_config_toml, load_lightwalletd_config,
     load_lightwalletd_config_from_merged, load_lightwalletd_config_with_env,
     resolve_lightwalletd_config_from_raw,
 };
@@ -320,6 +320,15 @@ async fn execute_wallet(
         .with_tree_state_replay_waiters_per_slot(tree_state_replay_waiters_per_slot);
     let grpc_adapter =
         LightwalletdGrpcAdapter::from_admitted_compatibility_query(wallet_query.clone())?;
+    // `compat.early_canonical_publication`: the pair publisher shares each
+    // candidate's canonical secondary with the chain-only methods as soon as it
+    // admits the writer's fence.
+    let early_canonical = (lightwalletd_config.tip_publication == TipPublication::EarlyCanonical)
+        .then(zinder_query::EarlyCanonicalPublication::new);
+    let grpc_adapter = match &early_canonical {
+        Some(early) => grpc_adapter.with_early_canonical(early.clone()),
+        None => grpc_adapter,
+    };
     let (incoming, listen_addr) = listener::bind(lightwalletd_config.listen_addr)?;
     let cancel = runtime.stopping();
     let (node_tip_witness, node_tip_witness_handle) =
@@ -377,6 +386,10 @@ async fn execute_wallet(
         WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF,
         cancel.clone(),
     );
+    let serving_pair_publisher = match early_canonical {
+        Some(early) => serving_pair_publisher.with_early_canonical_publication(early),
+        None => serving_pair_publisher,
+    };
     let serving_pair_publisher_handle = serving_pair_publisher
         .with_chain_event_wake(chain_event_wake)
         .with_wallet_projection_wake(wallet_projection_wake)

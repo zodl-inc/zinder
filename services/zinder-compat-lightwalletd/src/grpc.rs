@@ -53,9 +53,11 @@ use zinder_store::{
     RawBlobRetention,
 };
 
+use crate::CanonicalReaderSlot;
 use crate::block_methods::{
     BlockMethods, ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
-    EncodedChunkReadOutcome, RequestedBlock, TipCapture, requested_block, view_reaches,
+    EncodedChunkReadOutcome, RequestedBlock, TipCapture, UnaryCompactBlock, requested_block,
+    view_reaches,
 };
 use crate::compact_block_messages::CompactBlockShape;
 use crate::mempool::{
@@ -185,6 +187,10 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     donation_address: Option<Arc<str>>,
     ping: LightwalletdPing,
     response_compression: ResponseCompression,
+    /// The pair publisher's early canonical view, which the chain-only
+    /// methods read while it is ahead of the pair, when
+    /// `compat.early_canonical_publication` is on.
+    early_canonical: Option<zinder_query::EarlyCanonicalPublication>,
 }
 
 impl<QueryApi: std::fmt::Debug> std::fmt::Debug for LightwalletdGrpcAdapter<QueryApi> {
@@ -241,6 +247,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
             donation_address: None,
             ping: LightwalletdPing::default(),
             response_compression: ResponseCompression::DISABLED,
+            early_canonical: None,
         }
     }
 
@@ -354,6 +361,21 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     #[must_use]
     pub fn with_ping(mut self, ping: LightwalletdPing) -> Self {
         self.ping = ping;
+        self
+    }
+
+    /// Serves the chain-only methods from the pair publisher's early
+    /// canonical view while it is ahead of the serving pair.
+    ///
+    /// `early` is the handle given to the same publisher's
+    /// `with_early_canonical_publication`. Only `GetLatestBlock`, `GetBlock`,
+    /// `GetBlockNullifiers`, `GetBlockRange`, `GetBlockRangeNullifiers`, and
+    /// the `GetLightdInfo` height read it; every method that reads wallet
+    /// state, combines stores, or names a transaction keeps reading the pair.
+    /// Each request reads one pinned epoch.
+    #[must_use]
+    pub fn with_early_canonical(mut self, early: zinder_query::EarlyCanonicalPublication) -> Self {
+        self.early_canonical = Some(early);
         self
     }
 
@@ -1505,6 +1527,16 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockRangeStream>, Status> {
         let request = request.into_inner();
+        if let Some(chain_view) = range_chain_view(self, &request).await {
+            self.block_methods
+                .await_range_tip(&chain_view.pinned, "get_encoded_block_range", &request)
+                .await?;
+            return self
+                .block_methods
+                .encoded_block_range(&chain_view.pinned, &request, CompactBlockShape::for_range)
+                .await
+                .map(Response::new);
+        }
         let reads = self.query_api.block_reads();
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range", &request)
@@ -1524,6 +1556,20 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockFrameStream>, Status> {
         let request = request.into_inner();
+        if let Some(chain_view) = range_chain_view(self, &request).await {
+            self.block_methods
+                .await_range_tip(&chain_view.pinned, "get_encoded_block_range", &request)
+                .await?;
+            return self
+                .block_methods
+                .encoded_block_range_frames(
+                    &chain_view.pinned,
+                    &request,
+                    CompactBlockShape::for_range,
+                )
+                .await
+                .map(Response::new);
+        }
         let reads = self.query_api.block_reads();
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range", &request)
@@ -1545,6 +1591,24 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockRangeStream>, Status> {
         let request = request.into_inner();
+        if let Some(chain_view) = range_chain_view(self, &request).await {
+            self.block_methods
+                .await_range_tip(
+                    &chain_view.pinned,
+                    "get_encoded_block_range_nullifiers",
+                    &request,
+                )
+                .await?;
+            return self
+                .block_methods
+                .encoded_block_range(
+                    &chain_view.pinned,
+                    &request,
+                    CompactBlockShape::for_nullifier_range,
+                )
+                .await
+                .map(Response::new);
+        }
         let reads = self.query_api.block_reads();
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range_nullifiers", &request)
@@ -1564,6 +1628,24 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<lightwalletd::EncodedBlockFrameStream>, Status> {
         let request = request.into_inner();
+        if let Some(chain_view) = range_chain_view(self, &request).await {
+            self.block_methods
+                .await_range_tip(
+                    &chain_view.pinned,
+                    "get_encoded_block_range_nullifiers",
+                    &request,
+                )
+                .await?;
+            return self
+                .block_methods
+                .encoded_block_range_frames(
+                    &chain_view.pinned,
+                    &request,
+                    CompactBlockShape::for_nullifier_range,
+                )
+                .await
+                .map(Response::new);
+        }
         let reads = self.query_api.block_reads();
         self.block_methods
             .await_range_tip(reads, "get_encoded_block_range_nullifiers", &request)
@@ -1584,33 +1666,138 @@ where
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<EncodedBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block",
-                request.get_ref(),
-                CompactBlockShape::FULL_BLOCK,
-            )
-            .await?
-            .into_encoded()
-            .map(Response::new)
+        let block = chain_only_unary_block(
+            self,
+            "get_block",
+            request.get_ref(),
+            CompactBlockShape::FULL_BLOCK,
+        )
+        .await?;
+        block.into_encoded().map(Response::new)
     }
 
     async fn get_encoded_block_nullifiers(
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<EncodedBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block_nullifiers",
-                request.get_ref(),
-                CompactBlockShape::BLOCK_NULLIFIERS,
-            )
-            .await?
-            .into_encoded()
-            .map(Response::new)
+        let block = chain_only_unary_block(
+            self,
+            "get_block_nullifiers",
+            request.get_ref(),
+            CompactBlockShape::BLOCK_NULLIFIERS,
+        )
+        .await?;
+        block.into_encoded().map(Response::new)
     }
+}
+
+/// A generation of the pair publisher's early canonical view, found ahead of
+/// the serving pair for one request.
+struct EligibleChainView {
+    /// The early view's reader alone, so every read of the request answers
+    /// at the epoch found eligible.
+    pinned: CanonicalReaderSlot,
+    /// The early view's tip height: the highest height a chain-only answer
+    /// read from it reaches.
+    read_limit: u64,
+}
+
+/// What a chain-only request reads from the early view.
+#[derive(Clone, Copy)]
+enum ChainViewRead {
+    /// The tip itself, for `GetLatestBlock` and the `GetLightdInfo` height.
+    Tip,
+    /// Blocks through this height.
+    Through(u64),
+    /// One block named by hash alone, whose height is known only once read.
+    ByHash,
+}
+
+/// Returns the pair publisher's early canonical view for a chain-only request
+/// that reads `read`, or `None` for the request to read the serving pair.
+///
+/// The early view is the candidate generation's own canonical secondary,
+/// published once it admits the writer's fence and before the wallet half
+/// converges. It is chosen only while its chain epoch is newer than the
+/// pair's and its tip is above the pair's, and, for blocks through a height,
+/// only when that height is above the pair's tip and at or below the view's.
+/// The publisher withdraws the view only once a pair at its epoch or a newer
+/// one is published, so a chain-only answer never goes back from the view's
+/// tip to an older pair: it moves from the view to a pair serving at least the
+/// same tip, unless the chain itself reorganized to a shorter branch.
+async fn eligible_chain_view<Backend: CompatBackend>(
+    adapter: &LightwalletdGrpcAdapter<Backend>,
+    read: ChainViewRead,
+) -> Option<EligibleChainView> {
+    let early = adapter.early_canonical.as_ref()?.current()?;
+    let chain_epoch = early.chain_epoch();
+    let pair_epoch = {
+        let reads = adapter.query_api.block_reads();
+        let view = reads.capture_view().await.ok()?;
+        <Backend::BlockReads as CompactBlockReads>::view_chain_epoch(&view)
+    };
+    let chain_tip = u64::from(chain_epoch.visible_tip_height.value());
+    let pair_tip = u64::from(pair_epoch.visible_tip_height.value());
+    let ahead = chain_tip > pair_tip && chain_epoch.id > pair_epoch.id;
+    let eligible = ahead
+        && match read {
+            ChainViewRead::Tip | ChainViewRead::ByHash => true,
+            ChainViewRead::Through(height) => height > pair_tip && height <= chain_tip,
+        };
+    eligible.then(|| EligibleChainView {
+        pinned: CanonicalReaderSlot::new(Arc::clone(early.reader())),
+        read_limit: chain_tip,
+    })
+}
+
+/// Answers a `GetBlock` or `GetBlockNullifiers` request from the chain view
+/// when it is eligible, and otherwise from the serving pair.
+///
+/// A request by height reads the chain view only for a block above the
+/// pair's tip. A request by hash alone reads the chain view first and keeps
+/// its block only when it is at most the read limit; any other outcome reads
+/// the pair, so a hash the pair knows is still found.
+async fn chain_only_unary_block<Backend: CompatBackend>(
+    adapter: &LightwalletdGrpcAdapter<Backend>,
+    method: &'static str,
+    request: &lightwalletd::BlockId,
+    shape: CompactBlockShape,
+) -> Result<UnaryCompactBlock, Status> {
+    if request.height > 0 {
+        if let Some(chain_view) =
+            eligible_chain_view(adapter, ChainViewRead::Through(request.height)).await
+        {
+            return adapter
+                .block_methods
+                .unary_block(&chain_view.pinned, method, request, shape)
+                .await;
+        }
+    } else if let Some(chain_view) = eligible_chain_view(adapter, ChainViewRead::ByHash).await
+        && let Ok(block) = adapter
+            .block_methods
+            .unary_block(&chain_view.pinned, method, request, shape)
+            .await
+        && block
+            .height()
+            .is_ok_and(|height| height <= chain_view.read_limit)
+    {
+        return Ok(block);
+    }
+    adapter
+        .block_methods
+        .unary_block(adapter.query_api.block_reads(), method, request, shape)
+        .await
+}
+
+/// Returns the chain view a block-range request reads, through the higher of
+/// its two ends. A range missing either end reads the pair.
+async fn range_chain_view<'a, Backend: CompatBackend>(
+    adapter: &'a LightwalletdGrpcAdapter<Backend>,
+    request: &lightwalletd::BlockRange,
+) -> Option<EligibleChainView> {
+    let start = request.start.as_ref()?.height;
+    let end = request.end.as_ref()?.height;
+    eligible_chain_view(adapter, ChainViewRead::Through(start.max(end))).await
 }
 
 #[tonic::async_trait]
@@ -1636,6 +1823,13 @@ where
         &self,
         _request: Request<lightwalletd::ChainSpec>,
     ) -> Result<Response<lightwalletd::BlockId>, Status> {
+        if let Some(chain_view) = eligible_chain_view(self, ChainViewRead::Tip).await {
+            return self
+                .block_methods
+                .latest_block(&chain_view.pinned)
+                .await
+                .map(Response::new);
+        }
         self.block_methods
             .latest_block(self.query_api.block_reads())
             .await
@@ -1646,32 +1840,28 @@ where
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<lightwalletd::CompactBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block",
-                request.get_ref(),
-                CompactBlockShape::FULL_BLOCK,
-            )
-            .await?
-            .into_message()
-            .map(Response::new)
+        let block = chain_only_unary_block(
+            self,
+            "get_block",
+            request.get_ref(),
+            CompactBlockShape::FULL_BLOCK,
+        )
+        .await?;
+        block.into_message().map(Response::new)
     }
 
     async fn get_block_nullifiers(
         &self,
         request: Request<lightwalletd::BlockId>,
     ) -> Result<Response<lightwalletd::CompactBlock>, Status> {
-        self.block_methods
-            .unary_block(
-                self.query_api.block_reads(),
-                "get_block_nullifiers",
-                request.get_ref(),
-                CompactBlockShape::BLOCK_NULLIFIERS,
-            )
-            .await?
-            .into_message()
-            .map(Response::new)
+        let block = chain_only_unary_block(
+            self,
+            "get_block_nullifiers",
+            request.get_ref(),
+            CompactBlockShape::BLOCK_NULLIFIERS,
+        )
+        .await?;
+        block.into_message().map(Response::new)
     }
 
     type GetBlockRangeStream = GrpcStream<lightwalletd::CompactBlock>;
@@ -1681,6 +1871,16 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<Self::GetBlockRangeStream>, Status> {
         let request = request.into_inner();
+        if let Some(chain_view) = range_chain_view(self, &request).await {
+            self.block_methods
+                .await_range_tip(&chain_view.pinned, "get_block_range", &request)
+                .await?;
+            return self
+                .block_methods
+                .block_range(&chain_view.pinned, &request, CompactBlockShape::for_range)
+                .await
+                .map(Response::new);
+        }
         let reads = self.query_api.block_reads();
         self.block_methods
             .await_range_tip(reads, "get_block_range", &request)
@@ -1698,6 +1898,20 @@ where
         request: Request<lightwalletd::BlockRange>,
     ) -> Result<Response<Self::GetBlockRangeNullifiersStream>, Status> {
         let request = request.into_inner();
+        if let Some(chain_view) = range_chain_view(self, &request).await {
+            self.block_methods
+                .await_range_tip(&chain_view.pinned, "get_block_range_nullifiers", &request)
+                .await?;
+            return self
+                .block_methods
+                .block_range(
+                    &chain_view.pinned,
+                    &request,
+                    CompactBlockShape::for_nullifier_range,
+                )
+                .await
+                .map(Response::new);
+        }
         let reads = self.query_api.block_reads();
         self.block_methods
             .await_range_tip(reads, "get_block_range_nullifiers", &request)
@@ -1854,14 +2068,20 @@ where
         let taddr_support = self
             .query_api
             .advertises_transparent_address_support(self.wallet_address_index);
-        let mut lightd_info = self
-            .block_methods
-            .lightd_info(
-                self.query_api.block_reads(),
-                taddr_support,
-                self.wallet_address_index,
-            )
-            .await?;
+        let mut lightd_info =
+            if let Some(chain_view) = eligible_chain_view(self, ChainViewRead::Tip).await {
+                self.block_methods
+                    .lightd_info(&chain_view.pinned, taddr_support, self.wallet_address_index)
+                    .await?
+            } else {
+                self.block_methods
+                    .lightd_info(
+                        self.query_api.block_reads(),
+                        taddr_support,
+                        self.wallet_address_index,
+                    )
+                    .await?
+            };
         if let Some(node) = self.query_api.upstream_node_identity() {
             lightd_info.zcashd_build = node.build;
             lightd_info.zcashd_subversion = node.subversion;
