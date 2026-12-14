@@ -1645,11 +1645,12 @@ where
     ///
     /// The chain view admits a commit before the pair does, so it is above
     /// the pair right after each block and level with it once the pair
-    /// converges. A chain view that is level, behind, or unreadable is never
-    /// chosen, so a request never answers from a view older than the pair.
+    /// converges. A chain view that is level or behind is never chosen, nor
+    /// is one while the pair's tip cannot be read, so a request never answers
+    /// from a view older than the pair.
     async fn ahead_chain_view(&self) -> Option<&CanonicalReaderSlot> {
         let chain_view = self.chain_view.as_ref()?;
-        let chain_tip = chain_view.peek_visible_tip_height().await.ok()?;
+        let chain_tip = chain_view.peek_visible_tip_height();
         let pair_tip = self
             .query_api
             .block_reads()
