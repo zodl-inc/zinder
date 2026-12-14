@@ -1923,9 +1923,11 @@ fn wallet_compressed_options(
 /// starts with.
 const ADDRESS_INDEX_PREFIX_BYTES: usize = 32;
 
-/// Makes the filters of an address-index family record the 32-byte lock hash
-/// prefix of every key, beside the whole key, so a seek for an address that a
-/// file does not hold skips that file without reading a data block.
+/// Makes an address-index family's filters record each key's lock hash.
+///
+/// The filters keep the 32-byte lock hash prefix of every key beside the whole
+/// key, so a seek for an address that a file does not hold skips that file
+/// without reading a data block.
 ///
 /// `RocksDB` stores the extractor in each file's properties and uses a prefix
 /// filter only in files built with the same extractor, so files written
