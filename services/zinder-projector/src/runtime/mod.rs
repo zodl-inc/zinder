@@ -8,7 +8,12 @@ mod projector_control;
 pub mod recovery;
 
 use std::{
-    ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf, process::ExitCode, sync::Arc,
+    ffi::OsString,
+    net::SocketAddr,
+    num::NonZeroU32,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
     time::{Duration, Instant},
 };
 

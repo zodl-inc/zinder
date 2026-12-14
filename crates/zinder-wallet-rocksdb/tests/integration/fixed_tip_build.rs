@@ -648,9 +648,13 @@ fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_withou
     // stay inside one; both answer as the unfiltered contract test expects.
     assert_store(&outcome, &fixture)?;
     let absent = address_between(fixture.address_a, fixture.address_b);
-    assert!(collect_address_unspent_outputs(&outcome.store, absent, NonZeroU16::MIN)?.is_empty());
-    assert!(
-        collect_address_transaction_history(&outcome.store, absent, NonZeroU16::MIN)?.is_empty()
+    assert_eq!(
+        collect_address_unspent_outputs(&outcome.store, absent, NonZeroU16::MIN)?.len(),
+        0
+    );
+    assert_eq!(
+        collect_address_transaction_history(&outcome.store, absent, NonZeroU16::MIN)?.len(),
+        0
     );
     drop(outcome.store);
 
