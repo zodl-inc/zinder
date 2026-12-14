@@ -865,3 +865,120 @@ async fn recover_after_lean_publication(
     let status = |reply: Result<_, Status>| reply.err().ok_or_else(|| eyre!("expected a refusal"));
     Ok([status(wallet_reply)?, status(light_wallet_reply)?])
 }
+
+/// A wallet adapter that reads its pair from `pair` and, when given, its
+/// chain-only methods from an early canonical view over `early`.
+fn wallet_with_early_view(
+    pair: &Generation,
+    early: Option<&Generation>,
+) -> eyre::Result<LightwalletdGrpcAdapter<WalletServingQuery<()>>> {
+    let (slot, _updater) =
+        WalletServingPairSlot::with_updater(pair.read_pair()?, EpochPinRetention::default());
+    let adapter = LightwalletdGrpcAdapter::new(WalletServingQuery::from_serving_pair_slot(slot))
+        .with_tip_wait(tip_wait(Duration::from_millis(50)));
+    Ok(match early {
+        Some(early) => {
+            let publication = zinder_query::EarlyCanonicalPublication::new();
+            assert!(publication.offer(Arc::clone(&early.canonical), early.canonical.chain_epoch()));
+            adapter.with_early_canonical(publication)
+        }
+        None => adapter,
+    })
+}
+
+#[tokio::test]
+async fn an_early_view_ahead_of_the_pair_answers_the_chain_only_methods() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let wallet = wallet_with_early_view(&readers.lagging, Some(&readers.leading))?;
+
+    let tip = latest_block(&wallet).await?;
+    assert_eq!(tip.height, u64::from(SERVED_TIP));
+    let block = wallet
+        .get_block(Request::new(block_id(tip.height, &[])))
+        .await?
+        .into_inner();
+    assert_eq!(block.hash, tip.hash);
+    let blocks = drain(
+        wallet
+            .get_block_range(Request::new(range(u64::from(LAGGING_TIP), tip.height)))
+            .await,
+    )
+    .await
+    .map_err(|rejection| eyre!("the range was refused: {rejection:?}"))?;
+    assert_eq!(blocks.len(), 2);
+    // Tree states, like every method that reads wallet state, keep the pair.
+    let tree_state = wallet
+        .get_latest_tree_state(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner();
+    assert_eq!(tree_state.height, u64::from(LAGGING_TIP));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_chain_only_tip_stays_with_an_early_view_far_ahead() -> eyre::Result<()> {
+    // The wallet projection fell two blocks behind the early view: the
+    // chain-only tip stays at the view's tip instead of going back to the
+    // pair's.
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(SERVED_TIP + 1);
+    let mut early_writer = lagging_writer(&chain)?;
+    early_writer.append_live_block(&chain)?;
+    early_writer.append_live_block(&chain)?;
+    let early = Generation::admit(&mut early_writer)?;
+    let pair = Generation::admit(&mut lagging_writer(&chain)?)?;
+    let wallet = wallet_with_early_view(&pair, Some(&early))?;
+
+    assert_eq!(
+        latest_block(&wallet).await?.height,
+        u64::from(SERVED_TIP + 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_early_view_no_newer_than_the_pair_is_never_read() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Sibling)?;
+    let behind = wallet_with_early_view(&readers.leading, Some(&readers.lagging))?;
+    let level = wallet_with_early_view(&readers.leading, Some(&readers.lagging_next))?;
+
+    let pair_tip = latest_block(&wallet_with_early_view(&readers.leading, None)?).await?;
+    assert_eq!(latest_block(&behind).await?, pair_tip);
+    assert_eq!(latest_block(&level).await?, pair_tip);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_served_block_methods_read_the_early_view() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let wallet = wallet_with_early_view(&readers.lagging, Some(&readers.leading))?;
+    let tip = latest_block(&wallet).await?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(wallet.into_server())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let mut client = lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient::connect(
+        format!("http://{addr}"),
+    )
+    .await?;
+    let block = client
+        .get_block(block_id(tip.height, &[]))
+        .await?
+        .into_inner();
+    assert_eq!(block.hash, tip.hash);
+    let by_hash = client.get_block(block_id(0, &tip.hash)).await?.into_inner();
+    assert_eq!(by_hash.height, tip.height);
+    let mut blocks = client
+        .get_block_range(range(u64::from(LAGGING_TIP), tip.height))
+        .await?
+        .into_inner();
+    let mut heights = Vec::new();
+    while let Some(block) = blocks.next().await {
+        heights.push(block?.height);
+    }
+    assert_eq!(heights, [u64::from(LAGGING_TIP), tip.height]);
+    server.abort();
+    Ok(())
+}

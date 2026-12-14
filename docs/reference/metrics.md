@@ -590,6 +590,7 @@ it as the writer commits.
 | `zinder_wallet_serving_pair_publisher_cold_open_duration_seconds` | histogram | `status` | Time to open a new pair slot from the stores. |
 | `zinder_wallet_serving_pair_publisher_teardown_duration_seconds` | histogram | `status` | Time to close a retired pair. |
 | `zinder_wallet_serving_pair_publisher_candidate_prepared_total` | counter | `kind` | Candidates prepared: `cold` for a new slot, `recycled` for a reused one. More than four `cold` means refreshes keep failing. |
+| `zinder_wallet_serving_pair_publisher_early_canonical_total` | counter | `outcome` | With `compat.early_canonical_publication`: candidate canonical secondaries shared early with the chain-only methods (`published`), skipped (`not_at_writer_fence`, `not_newer`, `failed`), withdrawn by a pair at their epoch or a newer one (`superseded`), and candidates set aside because the writer moved past their shared secondary (`detached`). |
 | `zinder_wallet_serving_pair_publisher_open_generations` | gauge | | Pair slots holding open stores, at most four. |
 | `zinder_wallet_serving_pair_publisher_retained_pairs` | gauge | | Replaced pairs retained for epoch pins. Native query defaults to 60 seconds and accepts 60 to 300 seconds within the four-generation limit. |
 | `zinder_wallet_serving_pair_publisher_pinned_retired_pairs` | gauge | | Retired pairs that requests still hold. |

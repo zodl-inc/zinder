@@ -41,8 +41,8 @@ use std::{
 };
 
 use crate::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletServingAdmissionError, WalletServingReadPair,
+    AdmittedIngestControl, EarlyCanonicalPublication, OrderedBroadcaster, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletServingAdmissionError, WalletServingReadPair,
     node_broadcast::{STALE_VERIFICATION_RETRY, VerificationBasis},
     wallet_serving_pair::{
         CanonicalAdmission, EpochPinRetention, SlotSignals, WalletServingPairSlot,
@@ -977,6 +977,13 @@ pub struct WalletServingPairPublisher {
     visibility: ChainTipVisibilityObserver,
     /// Refreshes as soon as the writer announces a commit.
     chain_event_wake: ChainEventWake,
+    /// Early canonical publication, when on: the view chain-only reads use
+    /// ahead of the pair.
+    early_canonical: Option<EarlyCanonicalPublication>,
+    /// The writer's fence from the last writer status a refresh read, which a
+    /// candidate's canonical secondary must match exactly to be published
+    /// early.
+    early_writer_fence: Option<CanonicalWriterFence>,
     #[cfg(test)]
     candidate_preparations: CandidatePreparationCounts,
     #[cfg(test)]
@@ -1029,6 +1036,8 @@ impl WalletServingPairPublisher {
             observed_lag_chain_epochs: 0,
             visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
             chain_event_wake: ChainEventWake::none(),
+            early_canonical: None,
+            early_writer_fence: None,
             #[cfg(test)]
             candidate_preparations: CandidatePreparationCounts::default(),
             #[cfg(test)]
@@ -1052,6 +1061,92 @@ impl WalletServingPairPublisher {
     pub fn with_chain_event_wake(mut self, wake: ChainEventWake) -> Self {
         self.chain_event_wake = wake;
         self
+    }
+
+    /// Publishes each candidate's canonical secondary to `early` as soon as it
+    /// admits the writer's fence, before the wallet half converges.
+    ///
+    /// The view is the candidate generation's own canonical secondary, shared
+    /// read-only on the publisher's cache; no other store handle is opened.
+    /// It only moves to newer chain epochs and is withdrawn only when a pair
+    /// at its epoch or a newer one is published. Early publication never fails
+    /// a refresh: a candidate that cannot be published early is simply not,
+    /// and the pair keeps publishing as before.
+    #[must_use]
+    pub fn with_early_canonical_publication(mut self, early: EarlyCanonicalPublication) -> Self {
+        self.early_canonical = Some(early);
+        self
+    }
+
+    /// Whether `generation`'s candidate shares its canonical secondary as the
+    /// early canonical view, so convergence cannot catch it up.
+    fn candidate_canonical_is_frozen(&self, generation: usize) -> bool {
+        matches!(
+            &self.generations[generation].state,
+            SecondaryGenerationState::Candidate { candidate }
+                if Arc::strong_count(&candidate.canonical) > 1
+        )
+    }
+
+    /// Sets `generation`'s frozen candidate aside and returns another
+    /// generation to converge instead, or `None`, keeping the candidate, when
+    /// no other generation is free.
+    fn detach_frozen_candidate(&mut self, generation: usize) -> Option<usize> {
+        let replacement = self.inactive_generation_except(Some(generation))?;
+        let state = std::mem::replace(
+            &mut self.generations[generation].state,
+            SecondaryGenerationState::Vacant,
+        );
+        self.generations[generation].state = match state {
+            SecondaryGenerationState::Candidate { candidate } => {
+                SecondaryGenerationState::Detached {
+                    readers: PublishedReaders::new(*candidate),
+                }
+            }
+            other => other,
+        };
+        record_early_canonical("detached");
+        Some(replacement)
+    }
+
+    /// Shares the canonical secondary of `generation`'s candidate as the early
+    /// canonical view when it matches the writer's last fence exactly.
+    ///
+    /// Any failure only skips the early view; it is counted and the refresh
+    /// goes on.
+    async fn publish_early_canonical(&mut self, generation: usize) {
+        let Some(early) = self.early_canonical.clone() else {
+            return;
+        };
+        let Some(writer_fence) = self.early_writer_fence.clone() else {
+            return;
+        };
+        let SecondaryGenerationState::Candidate { candidate } = &self.generations[generation].state
+        else {
+            return;
+        };
+        if Arc::strong_count(&candidate.canonical) > 1 {
+            // Already shared as the early view at this fence.
+            return;
+        }
+        if zinder_runtime::expected_writer_fence(candidate.canonical.event_fence()) != writer_fence
+        {
+            record_early_canonical("not_at_writer_fence");
+            return;
+        }
+        let shared = Arc::clone(&candidate.canonical);
+        let opened = tokio::task::spawn_blocking(move || RocksDbCanonicalReader::new(shared)).await;
+        match opened {
+            Ok(Ok(reader)) => {
+                let chain_epoch = crate::CanonicalReader::chain_epoch(&reader);
+                if early.offer(Arc::new(reader), chain_epoch) {
+                    record_early_canonical("published");
+                } else {
+                    record_early_canonical("not_newer");
+                }
+            }
+            Ok(Err(_)) | Err(_) => record_early_canonical("failed"),
+        }
     }
 
     /// Runs bounded refreshes until shutdown, then retains reader ownership
@@ -1163,6 +1258,9 @@ impl WalletServingPairPublisher {
         let active_pair = serving_pair_slot.capture_ephemeral();
         self.adopt_ingest_control_halt(&active_pair);
         let writer_status = self.writer_status.fetch().await?;
+        if self.early_canonical.is_some() {
+            self.early_writer_fence.clone_from(&writer_status.fence);
+        }
         let relation = self.update_active_readiness(&active_pair, &writer_status)?;
         // A pair missing a table file is replaced at the writer's fence even
         // when that fence has not moved.
@@ -1244,7 +1342,9 @@ impl WalletServingPairPublisher {
             SecondaryGenerationState::Published { readers, .. } => {
                 Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
             }
-            SecondaryGenerationState::Vacant | SecondaryGenerationState::Candidate { .. } => None,
+            SecondaryGenerationState::Vacant
+            | SecondaryGenerationState::Candidate { .. }
+            | SecondaryGenerationState::Detached { .. } => None,
         };
         let newest_published = self
             .published_generation
@@ -1252,7 +1352,12 @@ impl WalletServingPairPublisher {
         let published = self
             .generations
             .iter()
-            .filter_map(published_readers)
+            .filter_map(|generation| match &generation.state {
+                SecondaryGenerationState::Detached { readers } => {
+                    Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
+                }
+                _ => published_readers(generation),
+            })
             .collect::<Vec<_>>();
         let candidates = self
             .generations
@@ -1474,6 +1579,11 @@ impl WalletServingPairPublisher {
     /// drained slots are reused in turn and none keeps the primary files of
     /// an old catch-up open while the others advance.
     fn inactive_generation(&self) -> Option<usize> {
+        self.inactive_generation_except(None)
+    }
+
+    /// [`Self::inactive_generation`], never choosing `excluded`.
+    fn inactive_generation_except(&self, excluded: Option<usize>) -> Option<usize> {
         let first = self
             .published_generation
             .map_or(0, |published| published + 1);
@@ -1481,6 +1591,7 @@ impl WalletServingPairPublisher {
             (first..first + SECONDARY_GENERATION_COUNT)
                 .map(|position| position % SECONDARY_GENERATION_COUNT)
                 .filter(|generation| Some(*generation) != self.published_generation)
+                .filter(move |generation| Some(*generation) != excluded)
         };
         let state = |generation: usize| &self.generations[generation].state;
         unpublished()
@@ -1496,6 +1607,14 @@ impl WalletServingPairPublisher {
                         state(*generation),
                         SecondaryGenerationState::Published { lease, readers }
                             if lease.is_reusable() && !readers.is_shared()
+                    )
+                })
+            })
+            .or_else(|| {
+                unpublished().find(|generation| {
+                    matches!(
+                        state(*generation),
+                        SecondaryGenerationState::Detached { readers } if !readers.is_shared()
                     )
                 })
             })
@@ -1535,6 +1654,14 @@ impl WalletServingPairPublisher {
                     }
                 }
             }
+            SecondaryGenerationState::Detached { readers } => match readers.into_candidate() {
+                Ok(candidate) => (Box::new(candidate), CandidatePreparation::Recycled),
+                Err(readers) => {
+                    self.generations[generation].state =
+                        SecondaryGenerationState::Detached { readers };
+                    return Err(WalletServingPairError::CandidateUnavailable { generation });
+                }
+            },
             SecondaryGenerationState::Vacant => (
                 self.open_cold_candidate(generation).await?,
                 CandidatePreparation::Cold,
@@ -1605,7 +1732,10 @@ impl WalletServingPairPublisher {
                 wallet_resources,
             )?;
             Ok::<_, WalletServingPairError>((
-                Box::new(SecondaryPairCandidate { canonical, wallet }),
+                Box::new(SecondaryPairCandidate {
+                    canonical: Arc::new(canonical),
+                    wallet,
+                }),
                 canonical_elapsed,
                 wallet_started_at.elapsed(),
             ))
@@ -1715,6 +1845,7 @@ impl WalletServingPairPublisher {
             publisher: self,
             generation,
             last_outcome: WalletServingConvergence::ReplicaBehind,
+            switch_frozen: false,
         };
         let outcome = converge_on_canonical_writer_fence(
             &mut probe,
@@ -1724,6 +1855,9 @@ impl WalletServingPairPublisher {
         )
         .await;
         let last_outcome = probe.last_outcome;
+        // Convergence may have moved to another generation when a candidate's
+        // canonical secondary, shared as the early view, fell behind.
+        let generation = probe.generation;
         match outcome {
             Ok(CanonicalFenceConvergence::Converged(attesting_status)) => {
                 self.publish_candidate(generation, &attesting_status).await
@@ -1752,7 +1886,11 @@ impl WalletServingPairPublisher {
         };
         let started_at = Instant::now();
         let candidate_task_outcome = tokio::task::spawn_blocking(move || {
-            candidate.canonical.try_catch_up()?;
+            // A canonical secondary shared as the early canonical view keeps its
+            // fence; it is caught up again once nothing else holds it.
+            if let Some(canonical) = Arc::get_mut(&mut candidate.canonical) {
+                canonical.try_catch_up()?;
+            }
             candidate.wallet.try_catch_up()?;
             let convergence = candidate_convergence(&candidate)?;
             Ok::<_, WalletServingPairError>((candidate, convergence))
@@ -1868,6 +2006,11 @@ impl WalletServingPairPublisher {
             self.writer_attestation.attest();
         }
         let served_epoch = pair.chain_epoch();
+        if let Some(early) = &self.early_canonical
+            && early.supersede(&served_epoch)
+        {
+            record_early_canonical("superseded");
+        }
         self.readiness.publish_served_epoch(&served_epoch);
         self.visibility
             .observe_commit(served_epoch.id, served_epoch.created_at);
@@ -2120,7 +2263,8 @@ impl SecondaryGeneration {
         match std::mem::replace(&mut self.state, SecondaryGenerationState::Vacant) {
             SecondaryGenerationState::Candidate { candidate } => Some(candidate),
             state @ (SecondaryGenerationState::Vacant
-            | SecondaryGenerationState::Published { .. }) => {
+            | SecondaryGenerationState::Published { .. }
+            | SecondaryGenerationState::Detached { .. }) => {
                 self.state = state;
                 None
             }
@@ -2133,14 +2277,27 @@ enum SecondaryGenerationState {
     Candidate {
         candidate: Box<SecondaryPairCandidate>,
     },
+    /// A candidate set aside because its canonical secondary is shared as the
+    /// early canonical view and the writer moved past it. It is reused, like a
+    /// drained published generation, once nothing else holds it.
+    Detached {
+        readers: PublishedReaders,
+    },
     Published {
         lease: GenerationLease<WalletServingReadPair>,
         readers: PublishedReaders,
     },
 }
 
+/// A candidate generation's secondaries.
+///
+/// The canonical secondary sits behind an [`Arc`] so that, with early
+/// canonical publication on, the same secondary can be shared read-only as
+/// the early canonical view once it admitted the writer's fence ahead of the
+/// wallet half. Convergence catches it up only while the candidate is its sole
+/// owner; a shared one keeps the exact fence it was shared at.
 struct SecondaryPairCandidate {
-    canonical: RocksDbCanonicalSecondary,
+    canonical: Arc<RocksDbCanonicalSecondary>,
     wallet: RocksDbWalletSecondary,
 }
 
@@ -2158,7 +2315,7 @@ struct PublishedReaders {
 impl PublishedReaders {
     fn new(candidate: SecondaryPairCandidate) -> Self {
         Self {
-            canonical: Arc::new(candidate.canonical),
+            canonical: candidate.canonical,
             wallet: Arc::new(candidate.wallet),
         }
     }
@@ -2173,14 +2330,17 @@ impl PublishedReaders {
     /// Returns both secondaries as a candidate, or `self` while anything
     /// else, such as a pair a request still holds, shares either of them.
     fn into_candidate(self) -> Result<SecondaryPairCandidate, Self> {
-        match (
-            Arc::try_unwrap(self.canonical),
-            Arc::try_unwrap(self.wallet),
-        ) {
-            (Ok(canonical), Ok(wallet)) => Ok(SecondaryPairCandidate { canonical, wallet }),
-            (canonical, wallet) => Err(Self {
-                canonical: canonical.map_or_else(std::convert::identity, Arc::new),
-                wallet: wallet.map_or_else(std::convert::identity, Arc::new),
+        if Arc::strong_count(&self.canonical) > 1 {
+            return Err(self);
+        }
+        match Arc::try_unwrap(self.wallet) {
+            Ok(wallet) => Ok(SecondaryPairCandidate {
+                canonical: self.canonical,
+                wallet,
+            }),
+            Err(wallet) => Err(Self {
+                canonical: self.canonical,
+                wallet,
             }),
         }
     }
@@ -2361,15 +2521,33 @@ struct CandidatePairFenceProbe<'a> {
     publisher: &'a mut WalletServingPairPublisher,
     generation: usize,
     last_outcome: WalletServingConvergence,
+    /// Set when the candidate's canonical secondary is shared as the early
+    /// view and can no longer reach the writer's fence; the next round then
+    /// converges another generation instead.
+    switch_frozen: bool,
 }
 
 impl CanonicalFenceProbe for CandidatePairFenceProbe<'_> {
     type Error = WalletServingPairError;
 
     async fn catch_up(&mut self) -> Result<Option<CanonicalWriterFence>, WalletServingPairError> {
+        if std::mem::take(&mut self.switch_frozen)
+            && let Some(replacement) = self.publisher.detach_frozen_candidate(self.generation)
+        {
+            self.generation = replacement;
+        }
         self.publisher.prepare_candidate(self.generation).await?;
-        match self.publisher.catch_up_candidate(self.generation).await? {
+        let outcome = self.publisher.catch_up_candidate(self.generation).await?;
+        // A candidate whose canonical secondary is shared as the early view
+        // keeps that fence. If this round still does not converge with the
+        // writer (the next round is called) or the wallet half passed it, it
+        // cannot converge any more, so the next round uses another generation.
+        let frozen = self
+            .publisher
+            .candidate_canonical_is_frozen(self.generation);
+        match outcome {
             Ok(()) => {
+                self.switch_frozen = frozen;
                 self.last_outcome = WalletServingConvergence::ReplicaBehind;
                 let source = self.publisher.candidate_wallet_source(self.generation)?;
                 Ok(Some(wallet_source_writer_fence(source)))
@@ -2377,6 +2555,13 @@ impl CanonicalFenceProbe for CandidatePairFenceProbe<'_> {
             Err(outcome) => {
                 self.last_outcome = outcome;
                 record_pair_convergence(outcome);
+                if outcome == WalletServingConvergence::ProjectionBehind {
+                    self.publisher
+                        .publish_early_canonical(self.generation)
+                        .await;
+                } else if outcome == WalletServingConvergence::ReplicaBehind {
+                    self.switch_frozen = frozen;
+                }
                 Ok(None)
             }
         }
@@ -2434,6 +2619,14 @@ const fn writer_fence_divergence_error(
             WalletServingPairError::WriterFenceMismatch
         }
     }
+}
+
+fn record_early_canonical(outcome: &'static str) {
+    metrics::counter!(
+        "zinder_wallet_serving_pair_publisher_early_canonical_total",
+        "outcome" => outcome
+    )
+    .increment(1);
 }
 
 fn record_pair_convergence(outcome: WalletServingConvergence) {
@@ -2662,6 +2855,7 @@ mod tests {
         refresh_failure_not_ready_cause, spawn_wallet_ingest_control_readiness_probe,
         spawn_wallet_node_probe, wallet_source_writer_fence,
     };
+    use crate::EarlyCanonicalPublication;
     use crate::{
         AdmittedIngestControl, NativeIndexGrpcAdapter, NativeWalletEndpointCapabilities,
         RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi,
@@ -7016,6 +7210,170 @@ mod tests {
         primaries.shutdown().await
     }
 
+    /// The highest tip a chain-only read can see: the early view's while it
+    /// is ahead of the pair, the pair's otherwise.
+    fn chain_only_tip(slot: &WalletServingPairSlot, early: &EarlyCanonicalPublication) -> u32 {
+        let pair = slot
+            .capture()
+            .canonical_fence()
+            .visible_tip()
+            .height
+            .value();
+        early.current().map_or(pair, |view| {
+            pair.max(view.chain_epoch().visible_tip_height.value())
+        })
+    }
+
+    /// A publisher with early canonical publication whose convergence gives
+    /// up quickly, so a refresh with the wallet behind returns.
+    async fn early_publication_publisher(
+        primaries: &AdvancingPrimaries,
+    ) -> Result<
+        (
+            WalletServingPairPublisher,
+            WalletServingPairSlot,
+            EarlyCanonicalPublication,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let (mut publisher, slot) = primaries
+            .bootstrap_publisher_every_with_attempts(
+                zinder_runtime::Readiness::default(),
+                Duration::from_millis(1),
+                std::num::NonZeroU8::new(3).ok_or("attempts")?,
+            )
+            .await?;
+        publisher.config.convergence_timeout = Duration::from_millis(200);
+        let early = EarlyCanonicalPublication::new();
+        Ok((
+            publisher.with_early_canonical_publication(early.clone()),
+            slot,
+            early,
+        ))
+    }
+
+    /// With the wallet behind, the candidate's own canonical secondary is
+    /// published early: the same instance, so no second store handle or
+    /// block cache exists. Once the wallet catches up, the pair at that
+    /// fence withdraws the view.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn early_canonical_view_is_the_candidate_canonical_secondary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let (mut publisher, slot, early) = early_publication_publisher(&primaries).await?;
+        let pair_tip = slot.capture().canonical_fence().visible_tip().height;
+        let fence = primaries.append_canonical_block()?;
+
+        let _ = publisher.refresh_once().await;
+
+        let view = early
+            .current()
+            .ok_or("the canonical half must be published early")?;
+        assert_eq!(
+            view.chain_epoch().visible_tip_height,
+            fence.visible_tip().height
+        );
+        assert_eq!(
+            slot.capture().canonical_fence().visible_tip().height,
+            pair_tip
+        );
+        let shares_a_candidate = publisher.generations.iter().any(|generation| {
+            matches!(&generation.state, SecondaryGenerationState::Candidate { candidate }
+                if std::ptr::eq(view.reader().secondary(), Arc::as_ptr(&candidate.canonical)))
+        });
+        assert!(
+            shares_a_candidate,
+            "the early view must be a candidate's own canonical secondary"
+        );
+
+        primaries.project_canonical_tip()?;
+        publisher.refresh_once().await?;
+        assert_eq!(slot.capture().canonical_fence(), fence);
+        assert!(
+            early.current().is_none(),
+            "the pair at its fence withdraws the view"
+        );
+        drop((view, slot));
+        drop(publisher);
+        primaries.shutdown().await
+    }
+
+    /// The chain-only tip never goes back. While the writer moves past a
+    /// frozen early view and the wallet then passes it, the view stays until
+    /// a pair at a newer epoch is published by another generation, and the
+    /// pair keeps publishing throughout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn early_canonical_tip_never_regresses_and_the_pair_keeps_publishing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let (mut publisher, slot, early) = early_publication_publisher(&primaries).await?;
+        let mut highest = chain_only_tip(&slot, &early);
+        let mut check = |slot: &WalletServingPairSlot, step: &str| -> Result<(), String> {
+            let tip = chain_only_tip(slot, &early);
+            if tip < highest {
+                return Err(format!(
+                    "chain-only tip went back from {highest} to {tip} at {step}"
+                ));
+            }
+            highest = tip;
+            Ok(())
+        };
+
+        primaries.append_canonical_block()?;
+        let _ = publisher.refresh_once().await;
+        check(&slot, "first early publication")?;
+        primaries.append_canonical_block()?;
+        let _ = publisher.refresh_once().await;
+        check(&slot, "writer past the frozen view")?;
+        primaries.project_canonical_tip()?;
+        let fence = primaries.canonical_primary()?.event_fence();
+        for _ in 0..4 {
+            if publisher.refresh_once().await.is_ok() && slot.capture().canonical_fence() == fence {
+                break;
+            }
+        }
+        check(&slot, "wallet past the frozen view")?;
+        assert_eq!(
+            slot.capture().canonical_fence(),
+            fence,
+            "the pair must publish the writer's fence from another generation"
+        );
+        for _ in 0..3 {
+            age_out_retained_pairs(&mut publisher, 0);
+            let fence = primaries.append_block()?;
+            publisher.refresh_once().await?;
+            check(&slot, "steady blocks")?;
+            assert_eq!(slot.capture().canonical_fence(), fence);
+        }
+        drop(slot);
+        drop(publisher);
+        primaries.shutdown().await
+    }
+
+    /// Without the switch, a candidate's canonical secondary is never shared.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_early_view_without_the_switch() -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let (mut publisher, slot) = primaries
+            .bootstrap_publisher_every_with_attempts(
+                zinder_runtime::Readiness::default(),
+                Duration::from_millis(1),
+                std::num::NonZeroU8::new(3).ok_or("attempts")?,
+            )
+            .await?;
+        publisher.config.convergence_timeout = Duration::from_millis(200);
+        primaries.append_canonical_block()?;
+        let _ = publisher.refresh_once().await;
+        assert!(publisher.generations.iter().all(|generation| !matches!(
+            &generation.state,
+            SecondaryGenerationState::Candidate { candidate }
+                if Arc::strong_count(&candidate.canonical) > 1
+        )));
+        drop(slot);
+        drop(publisher);
+        primaries.shutdown().await
+    }
+
     /// A refresh publishes the writer's latest fence, so blocks committed
     /// before one refresh share one publication and the earlier height gets
     /// no pair of its own.
@@ -9639,7 +9997,9 @@ mod tests {
     ) -> Option<bool> {
         match &publisher.generations[generation].state {
             SecondaryGenerationState::Published { lease, .. } => Some(lease.is_reusable()),
-            SecondaryGenerationState::Vacant | SecondaryGenerationState::Candidate { .. } => None,
+            SecondaryGenerationState::Vacant
+            | SecondaryGenerationState::Candidate { .. }
+            | SecondaryGenerationState::Detached { .. } => None,
         }
     }
 

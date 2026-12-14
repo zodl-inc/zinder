@@ -49,6 +49,7 @@ mod ordered_transactions;
 pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarget};
 mod postgres_canonical_follow;
 mod postgres_mempool_feed;
+mod early_canonical_publication;
 mod postgres_serving_readers;
 mod rocksdb_serving_readers;
 pub mod runtime;
@@ -65,6 +66,7 @@ pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
 pub use data_coverage::{
     DataCoveragePolicy, MethodOmission, canonical_chain_coverage_at, canonical_coverage_part,
 };
+pub use early_canonical_publication::{EarlyCanonical, EarlyCanonicalPublication};
 pub use forwarded_read::{
     DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT, DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS,
     DEFAULT_FORWARDED_READ_MAX_CONCURRENT, DEFAULT_FORWARDED_READ_WAIT,

@@ -1404,6 +1404,24 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `FAILED_PRECONDITION`.",
     },
     EnvVarDoc {
+        name: "ZINDER_COMPAT__EARLY_CANONICAL_PUBLICATION",
+        toml_path: "compat.early_canonical_publication",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "In wallet serving, publishes each new canonical tip to the chain-only methods \
+                      (`GetLatestBlock`, `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`, \
+                      `GetBlockRangeNullifiers`, and the height `GetLightdInfo` reports) from the \
+                      serving pair publisher's own candidate canonical secondary as soon as it \
+                      admits the writer's fence, before the wallet projection converges. No second \
+                      store handle or block cache is opened. The chain-only tip only moves forward: \
+                      the early view is withdrawn only once a pair at its epoch or a newer one is \
+                      published. Every other method keeps reading the converged pair, so for a few \
+                      milliseconds after each block UTXO, history and transaction answers can \
+                      reflect the previous tip. A failure of the early view only stops it; the pair \
+                      keeps serving. Light-wallet serving ignores it. Defaults to `false`.",
+    },
+    EnvVarDoc {
         name: "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
         toml_path: "compat.proxy_protocol_trusted_cidrs",
         used_by: &["zinder-compat-lightwalletd"],
@@ -2829,6 +2847,7 @@ mod tests {
                 "ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS",
                 "ZINDER_COMPAT__DONATION_ADDRESS",
                 "ZINDER_COMPAT__PING_VERY_INSECURE",
+                "ZINDER_COMPAT__EARLY_CANONICAL_PUBLICATION",
                 "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
                 "ZINDER_COMPAT__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
                 "ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY",
