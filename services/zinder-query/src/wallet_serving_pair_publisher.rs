@@ -1348,6 +1348,10 @@ impl WalletServingPairPublisher {
     /// blocking pool. Published readers are shared with that task, and a
     /// candidate moves to it and back as it does for catch-up. A task that
     /// fails drops the candidate, and a later refresh opens its slot cold.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The sample keeps published, set-aside and candidate generations in one pass."
+    )]
     async fn refresh_verification_and_sample_memory(&mut self) {
         let published_readers = |generation: &SecondaryGeneration| match &generation.state {
             SecondaryGenerationState::Published { readers, .. } => {
