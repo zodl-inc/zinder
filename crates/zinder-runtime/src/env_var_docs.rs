@@ -1751,6 +1751,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       parked at its wallet transition limit waits at most a quarter of its \
                       retention lease between checks. Must be greater than zero. Defaults to \
                       250.",
+    },
+    EnvVarDoc {
         name: "ZINDER_PROJECTOR__FOLLOW__WARM_WALLET_TABLE_READERS",
         toml_path: "projector.follow.warm_wallet_table_readers",
         used_by: &["zinder-projector"],
