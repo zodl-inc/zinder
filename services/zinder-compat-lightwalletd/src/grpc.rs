@@ -1791,8 +1791,8 @@ async fn chain_only_unary_block<Backend: CompatBackend>(
 
 /// Returns the chain view a block-range request reads, through the higher of
 /// its two ends. A range missing either end reads the pair.
-async fn range_chain_view<'a, Backend: CompatBackend>(
-    adapter: &'a LightwalletdGrpcAdapter<Backend>,
+async fn range_chain_view<Backend: CompatBackend>(
+    adapter: &LightwalletdGrpcAdapter<Backend>,
     request: &lightwalletd::BlockRange,
 ) -> Option<EligibleChainView> {
     let start = request.start.as_ref()?.height;
