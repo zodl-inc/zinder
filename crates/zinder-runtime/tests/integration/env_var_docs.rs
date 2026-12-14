@@ -155,6 +155,10 @@ fn expected_env_var_name(toml_path: &str) -> String {
     format!("ZINDER_{encoded}")
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "One arm per documented setting keeps the table greppable."
+)]
 fn dummy_value_for(toml_path: &str) -> &'static str {
     match toml_path {
         "observability.otlp_endpoint" => "https://collector.internal:4317",

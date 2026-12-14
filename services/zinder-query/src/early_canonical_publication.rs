@@ -78,33 +78,35 @@ impl EarlyCanonicalPublication {
     /// Publishes `reader` at `chain_epoch` unless the current view is at that
     /// epoch or a newer one, and returns whether it did. The pair publisher
     /// calls it; it is public so adapters can be tested against a view.
+    #[must_use]
     pub fn offer(&self, reader: Arc<RocksDbCanonicalReader>, chain_epoch: ChainEpoch) -> bool {
         let mut current = self.current.lock();
-        if current
+        let newer = current
             .as_ref()
-            .is_some_and(|view| view.chain_epoch.id >= chain_epoch.id)
-        {
-            return false;
+            .is_none_or(|view| chain_epoch.id > view.chain_epoch.id);
+        if newer {
+            *current = Some(EarlyCanonical {
+                reader,
+                chain_epoch,
+            });
         }
-        *current = Some(EarlyCanonical {
-            reader,
-            chain_epoch,
-        });
-        true
+        drop(current);
+        newer
     }
 
     /// Withdraws the view once a pair at `pair_epoch` serves it: the pair's
     /// epoch is the view's or a newer one. Returns whether it withdrew one.
+    #[must_use]
     pub fn supersede(&self, pair_epoch: &ChainEpoch) -> bool {
         let mut current = self.current.lock();
-        if current
+        let withdraw = current
             .as_ref()
-            .is_some_and(|view| pair_epoch.id >= view.chain_epoch.id)
-        {
+            .is_some_and(|view| pair_epoch.id >= view.chain_epoch.id);
+        if withdraw {
             *current = None;
-            return true;
         }
-        false
+        drop(current);
+        withdraw
     }
 }
 
