@@ -1221,7 +1221,7 @@ async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std:
         primary = next_primary;
         control.set_writer_status(lifecycle_writer_status(&primary));
         publisher.refresh().await;
-        publisher.maintain_readers().await;
+        publisher.record_resource_gauges().await;
         assert_eq!(
             slot.peek_visible_tip_height(),
             block.height,
