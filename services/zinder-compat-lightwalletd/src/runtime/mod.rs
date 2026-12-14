@@ -34,7 +34,7 @@ use crate::{
 
 pub use config::{
     CompatServing, LightwalletdConfig, LightwalletdConfigError, LightwalletdConfigOverrides,
-    PublicRoutes, lightwalletd_config_toml, load_lightwalletd_config,
+    PublicRoutes, TipPublication, lightwalletd_config_toml, load_lightwalletd_config,
     load_lightwalletd_config_from_merged, load_lightwalletd_config_with_env,
     resolve_lightwalletd_config_from_raw,
 };
@@ -300,7 +300,7 @@ async fn execute_wallet(
         lightwalletd_config.storage.recent_block_warm_blocks,
         startup_cancel.clone(),
     );
-    let chain_view = if lightwalletd_config.chain_view_fast_publication {
+    let chain_view = if lightwalletd_config.tip_publication == TipPublication::ChainViewFirst {
         let bootstrap = Box::pin(bootstrap_chain_view(
             &lightwalletd_config,
             &ingest_control,
