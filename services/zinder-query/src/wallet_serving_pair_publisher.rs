@@ -1078,6 +1078,15 @@ impl WalletServingPairPublisher {
         self
     }
 
+    /// Withdraws the early canonical view once a pair at `pair_epoch` serves it.
+    fn withdraw_early_canonical(&self, pair_epoch: &zinder_core::ChainEpoch) {
+        if let Some(early) = &self.early_canonical
+            && early.supersede(pair_epoch)
+        {
+            record_early_canonical("superseded");
+        }
+    }
+
     /// Whether `generation`'s candidate shares its canonical secondary as the
     /// early canonical view, so convergence cannot catch it up.
     fn candidate_canonical_is_frozen(&self, generation: usize) -> bool {
@@ -1103,7 +1112,9 @@ impl WalletServingPairPublisher {
                     readers: PublishedReaders::new(*candidate),
                 }
             }
-            other => other,
+            other @ (SecondaryGenerationState::Vacant
+            | SecondaryGenerationState::Published { .. }
+            | SecondaryGenerationState::Detached { .. }) => other,
         };
         record_early_canonical("detached");
         Some(replacement)
@@ -1114,7 +1125,7 @@ impl WalletServingPairPublisher {
     ///
     /// Any failure only skips the early view; it is counted and the refresh
     /// goes on.
-    async fn publish_early_canonical(&mut self, generation: usize) {
+    async fn publish_early_canonical(&self, generation: usize) {
         let Some(early) = self.early_canonical.clone() else {
             return;
         };
@@ -1356,7 +1367,9 @@ impl WalletServingPairPublisher {
                 SecondaryGenerationState::Detached { readers } => {
                     Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
                 }
-                _ => published_readers(generation),
+                SecondaryGenerationState::Published { .. }
+                | SecondaryGenerationState::Vacant
+                | SecondaryGenerationState::Candidate { .. } => published_readers(generation),
             })
             .collect::<Vec<_>>();
         let candidates = self
@@ -2006,11 +2019,7 @@ impl WalletServingPairPublisher {
             self.writer_attestation.attest();
         }
         let served_epoch = pair.chain_epoch();
-        if let Some(early) = &self.early_canonical
-            && early.supersede(&served_epoch)
-        {
-            record_early_canonical("superseded");
-        }
+        self.withdraw_early_canonical(&served_epoch);
         self.readiness.publish_served_epoch(&served_epoch);
         self.visibility
             .observe_commit(served_epoch.id, served_epoch.created_at);
@@ -7253,9 +7262,11 @@ mod tests {
     }
 
     /// With the wallet behind, the candidate's own canonical secondary is
-    /// published early: the same instance, so no second store handle or
-    /// block cache exists. Once the wallet catches up, the pair at that
-    /// fence withdraws the view.
+    /// published early.
+    ///
+    /// It is the same instance, so no second store handle or block cache
+    /// exists. Once the wallet catches up, the pair at that fence withdraws
+    /// the view.
     #[tokio::test(flavor = "multi_thread")]
     async fn early_canonical_view_is_the_candidate_canonical_secondary()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -7298,10 +7309,11 @@ mod tests {
         primaries.shutdown().await
     }
 
-    /// The chain-only tip never goes back. While the writer moves past a
-    /// frozen early view and the wallet then passes it, the view stays until
-    /// a pair at a newer epoch is published by another generation, and the
-    /// pair keeps publishing throughout.
+    /// The chain-only tip never goes back, and the pair keeps publishing.
+    ///
+    /// While the writer moves past a frozen early view and the wallet then
+    /// passes it, the view stays until another generation publishes a pair at
+    /// a newer epoch.
     #[tokio::test(flavor = "multi_thread")]
     async fn early_canonical_tip_never_regresses_and_the_pair_keeps_publishing()
     -> Result<(), Box<dyn std::error::Error>> {
