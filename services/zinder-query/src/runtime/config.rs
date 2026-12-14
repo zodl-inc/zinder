@@ -439,10 +439,8 @@ pub fn resolve_query_config_from_raw(
     let wallet_primary_path = require_field(config.wallet.path, "wallet.path")?;
     let wallet_secondary_root =
         require_field(config.wallet.secondary_path, "wallet.secondary_path")?;
-    let mut wallet_rocksdb_budget =
+    let wallet_rocksdb_budget =
         resolve_wallet_projection_reader_rocksdb_budget(config.wallet.rocksdb)?;
-    wallet_rocksdb_budget.wallet_address_prefix_filter =
-        config.wallet.address_prefix_filter.unwrap_or(false);
     require_distinct_storage_paths(
         &storage.path,
         &storage.secondary_path,
