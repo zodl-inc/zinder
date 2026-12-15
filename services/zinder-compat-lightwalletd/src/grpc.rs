@@ -108,9 +108,17 @@ const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_
 ///
 /// A request reads the first output of each distinct address before it sends
 /// a row. Running these reads together makes a request wait for about one
-/// read per this many addresses instead of one per address, and the bound
-/// keeps one request from taking more than this many blocking-pool threads.
-const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 16;
+/// read per this many addresses instead of one per address.
+const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 64;
+/// Most UTXO first reads the process runs at once, over all requests.
+///
+/// Each first read holds a blocking-pool thread while it reads storage. The
+/// bound is process-wide, so the blocking-pool threads these reads take stay
+/// at this many however many requests arrive together.
+const ADDRESS_UTXO_FIRST_READS_IN_PROCESS: usize = 64;
+/// The permits of [`ADDRESS_UTXO_FIRST_READS_IN_PROCESS`].
+static ADDRESS_UTXO_FIRST_READS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(ADDRESS_UTXO_FIRST_READS_IN_PROCESS);
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
 ///
 /// The stream remembers each id it sent so it can skip repeats, and that set
@@ -2636,8 +2644,9 @@ impl AddressUtxoMerge {
     }
 
     /// Reads the first output of every added address, up to
-    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] reads at once, in request
-    /// order. The first address in request order whose read or reply fails
+    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] reads at once and while one of
+    /// the process's [`ADDRESS_UTXO_FIRST_READS_IN_PROCESS`] permits is free,
+    /// in request order. The first address in request order whose read or reply fails
     /// fails the request at once, and the reads still in progress stop.
     async fn read_first_outputs(&mut self) -> Result<(), Status> {
         let address_count = self.addresses.len();
@@ -2648,6 +2657,11 @@ impl AddressUtxoMerge {
             .addresses
             .iter_mut()
             .map(|merged| async move {
+                // The semaphore is a static that is never closed.
+                let _permit = ADDRESS_UTXO_FIRST_READS
+                    .acquire()
+                    .await
+                    .map_err(|_| Status::unavailable("UTXO first reads closed"))?;
                 let next = merged.outputs.next_with_tx_index().await;
                 next_address_utxo_reply(&merged.address, next)
             })

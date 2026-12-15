@@ -1820,12 +1820,12 @@ async fn address_utxos_read_each_address_of_a_small_request_in_one_page() -> eyr
 
 /// A many-address request reads its addresses' first outputs together.
 ///
-/// It then waits for about one read per 16 addresses rather than one per
-/// address, and it never has more than 16 of those reads in progress.
+/// It then waits for about one read per 64 addresses rather than one per
+/// address, and it never has more than 64 of those reads in progress.
 #[tokio::test]
 async fn address_utxos_read_the_first_outputs_of_many_addresses_together() -> eyre::Result<()> {
     const ADDRESSES: u32 = 100;
-    const FIRST_READ_CONCURRENCY: usize = 16;
+    const FIRST_READ_CONCURRENCY: usize = 64;
     let (mut store_fixture, addresses) = busy_addresses_fixture(0x40, ADDRESSES, 1)?;
     let gate = ConcurrentPageReadGate::new(FIRST_READ_CONCURRENCY);
     let (adapter, reads) =
@@ -1857,6 +1857,51 @@ async fn address_utxos_read_the_first_outputs_of_many_addresses_together() -> ey
     assert_eq!(list, streamed);
     assert_eq!(reads.pages(), 2 * u32_to_usize(ADDRESSES));
     assert_eq!(gate.peak_in_progress(), FIRST_READ_CONCURRENCY);
+    Ok(())
+}
+
+/// Many-address requests that arrive together share the process's first-read
+/// permits: however many arrive, no more than 64 first reads are in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_utxo_requests_share_the_process_first_read_permits() -> eyre::Result<()> {
+    const ADDRESSES: u32 = 100;
+    const REQUESTS: usize = 3;
+    const FIRST_READS_IN_PROCESS: usize = 64;
+    let (mut store_fixture, addresses) = busy_addresses_fixture(0x41, ADDRESSES, 1)?;
+    let gate = ConcurrentPageReadGate::new(FIRST_READS_IN_PROCESS);
+    let (adapter, reads) =
+        gated_counting_utxo_adapter(&mut store_fixture, None, Some(Arc::clone(&gate)), None)?;
+    let request = lightwalletd::GetAddressUtxosArg {
+        addresses,
+        start_height: 0,
+        max_entries: 0,
+    };
+
+    let streams = (0..REQUESTS).map(|_| {
+        let adapter = &adapter;
+        let request = request.clone();
+        async move {
+            collect_stream(
+                adapter
+                    .get_address_utxos_stream(Request::new(request))
+                    .await?
+                    .into_inner(),
+            )
+            .await
+        }
+    });
+    let streamed = tokio::time::timeout(
+        Duration::from_secs(30),
+        futures_util::future::join_all(streams),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("concurrent requests never had 64 first reads in progress"))?;
+
+    for request_rows in streamed {
+        assert_eq!(request_rows?.len(), u32_to_usize(ADDRESSES));
+    }
+    assert_eq!(reads.pages(), REQUESTS * u32_to_usize(ADDRESSES));
+    assert_eq!(gate.peak_in_progress(), FIRST_READS_IN_PROCESS);
     Ok(())
 }
 
