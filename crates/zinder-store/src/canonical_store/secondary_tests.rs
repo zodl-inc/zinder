@@ -3359,7 +3359,10 @@ fn an_index_that_starts_with_the_held_entries_reads_only_the_rows_after_them_che
     put_entry(&entry2)?;
     let held = vec![entry1.clone(), entry2.clone()];
 
-    assert_eq!(read_settled_segment_entries_after(db, &held)?, Some(Vec::new()));
+    assert_eq!(
+        read_settled_segment_entries_after(db, &held)?,
+        Some(Vec::new())
+    );
     assert_eq!(read_settled_segment_entries_after(db, &[])?, None);
 
     put_entry(&entry3)?;
