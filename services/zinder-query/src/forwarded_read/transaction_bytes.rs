@@ -33,13 +33,6 @@ pub(super) enum Lookup {
 
 pub(super) struct TransactionBytes {
     state: Arc<Mutex<State>>,
-    /// Transactions with a body read started before their lookup placed
-    /// them, so a second lookup of the same id does not start another.
-    ///
-    /// Kept apart from `state`: dropping the last handle of a running fetch
-    /// while `state` is locked can drop the claim the fetch owns, and a claim
-    /// that locked `state` to release itself would then deadlock.
-    prefetching: Arc<Mutex<HashSet<TransactionId>>>,
     cache_populated: Arc<Notify>,
     capacity: usize,
 }
@@ -51,13 +44,15 @@ struct State {
     /// lookup never blocks a `Transaction` point lookup with reserved slots.
     flights: HashMap<FlightKey, (u64, WeakShared<BoxFuture<'static, FetchOutcome>>)>,
     next_flight: u64,
+    /// Transactions with a body read started before their lookup placed
+    /// them, so a second lookup of the same id does not start another.
+    prefetching: HashSet<TransactionId>,
 }
 
 impl TransactionBytes {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             state: Arc::default(),
-            prefetching: Arc::default(),
             cache_populated: Arc::default(),
             capacity,
         }
@@ -84,27 +79,20 @@ impl TransactionBytes {
     /// cached under any digest, a fetch of them is running, or another early
     /// read of it holds the claim. The returned claim gives it back on drop.
     pub(super) fn claim_prefetch(&self, transaction_id: TransactionId) -> Option<PrefetchClaim> {
-        let known = {
-            let state = self.state.lock();
-            state.cache.holds(transaction_id)
+        {
+            let mut state = self.state.lock();
+            let known = state.cache.holds(transaction_id)
                 || state.flights.iter().any(|((id, _, _), (_, weak))| {
                     *id == transaction_id && weak.upgrade().is_some()
-                })
-        };
-        if known || !self.prefetching.lock().insert(transaction_id) {
-            return None;
+                });
+            if known || !state.prefetching.insert(transaction_id) {
+                return None;
+            }
         }
         Some(PrefetchClaim {
-            prefetching: Arc::clone(&self.prefetching),
+            state: Arc::clone(&self.state),
             transaction_id,
         })
-    }
-
-    /// Runs `inside` with the cache state locked.
-    #[cfg(test)]
-    pub(super) fn with_state_locked<T>(&self, inside: impl FnOnce() -> T) -> T {
-        let _state = self.state.lock();
-        inside()
     }
 
     /// Returns the cached bytes of `mined`, joins a fetch of `kind` already
@@ -194,7 +182,7 @@ impl TransactionBytes {
 
 /// An early body read's claim on its transaction id.
 pub(super) struct PrefetchClaim {
-    prefetching: Arc<Mutex<HashSet<TransactionId>>>,
+    state: Arc<Mutex<State>>,
     transaction_id: TransactionId,
 }
 
@@ -209,7 +197,7 @@ impl std::fmt::Debug for PrefetchClaim {
 
 impl Drop for PrefetchClaim {
     fn drop(&mut self) {
-        self.prefetching.lock().remove(&self.transaction_id);
+        self.state.lock().prefetching.remove(&self.transaction_id);
     }
 }
 
