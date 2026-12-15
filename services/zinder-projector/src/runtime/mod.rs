@@ -80,6 +80,7 @@ const CANONICAL_FENCE_CONVERGENCE_MAX_DELAY: Duration = Duration::from_secs(1);
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS: u32 = 1_024;
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS_USIZE: usize =
     CANONICAL_CONTROL_EVENT_PAGE_EVENTS as usize;
+const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the projector waits before it opens its canonical secondary
 /// again while the writer has yet to raise the store's reorg window.
 const REORG_WINDOW_RAISE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -537,10 +538,7 @@ async fn run_continuous_wallet_following(
         if wallet_source == target_source {
             wallet.record_resource_gauges();
             following_readiness.caught_up(wallet_source.source_position().tip.height.value());
-            if let Some(command) = control
-                .next_command_or_poll(&cancel, config.follow.poll_interval)
-                .await?
-            {
+            if let Some(command) = control.next_command_or_poll(&cancel).await? {
                 apply_projector_control_command(
                     config,
                     readiness,
@@ -579,7 +577,7 @@ async fn run_continuous_wallet_following(
         .await
         {
             Ok(RetainedEventPageValidation::Reconverge) => {
-                if wait_for_follow_poll(&cancel, config.follow.poll_interval).await {
+                if wait_for_follow_poll(&cancel).await {
                     return Ok(());
                 }
                 continue;
@@ -625,7 +623,7 @@ async fn run_continuous_wallet_following(
             }
             WalletTransitionOutcome::Cancelled => return Ok(()),
             WalletTransitionOutcome::Reconverge => {
-                if wait_for_follow_poll(&cancel, config.follow.poll_interval).await {
+                if wait_for_follow_poll(&cancel).await {
                     return Ok(());
                 }
                 continue;
@@ -801,11 +799,10 @@ impl ProjectorControlTasks {
     async fn next_command_or_poll(
         &mut self,
         cancel: &CancellationToken,
-        poll_interval: Duration,
     ) -> Result<Option<ProjectorControlCommand>, ProjectorError> {
         let (Some(commands), Some(server)) = (self.commands.as_mut(), self.server.as_mut()) else {
             tokio::select! {
-                _cancelled = wait_for_follow_poll(cancel, poll_interval) => {}
+                _cancelled = wait_for_follow_poll(cancel) => {}
                 () = self.commit_wake.announced() => {}
             }
             return Ok(None);
@@ -823,7 +820,7 @@ impl ProjectorControlTasks {
                     Err(error) => Err(ProjectorError::ProjectorControlServer(error)),
                 }
             },
-            () = tokio::time::sleep(poll_interval) => Ok(None),
+            () = tokio::time::sleep(FOLLOW_POLL_INTERVAL) => Ok(None),
             () = self.commit_wake.announced() => Ok(None),
         }
     }
@@ -1517,10 +1514,10 @@ fn resulting_epoch_for_transition(
     ))
 }
 
-async fn wait_for_follow_poll(cancel: &CancellationToken, poll_interval: Duration) -> bool {
+async fn wait_for_follow_poll(cancel: &CancellationToken) -> bool {
     tokio::select! {
         () = cancel.cancelled() => true,
-        () = tokio::time::sleep(poll_interval) => false,
+        () = tokio::time::sleep(FOLLOW_POLL_INTERVAL) => false,
     }
 }
 
