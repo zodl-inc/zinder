@@ -344,7 +344,7 @@ async fn project_wallet(
     // Admission needs the wallet cursor to choose a fence. Only the phase
     // performing the current operation owns its failure.
     let admission = active_phase.replace(StartupPhase::RecoverState.start());
-    let resumable_wallet = open_resumable_wallet(config, canonical.reorg_policy(), &cancel).await?;
+    let resumable_wallet = open_resumable_wallet(config, canonical.reorg_policy())?;
     let recovery = std::mem::replace(active_phase, admission);
     let resumable_source = resumable_wallet
         .as_ref()
@@ -447,7 +447,7 @@ async fn construct_wallet(
         config.network,
         config.wallet_rocksdb_budget,
     )?;
-    let wallet = warm_wallet_if_configured(wallet, config, cancel).await?;
+    warm_wallet_if_configured(&wallet, config);
     tracing::info!(
         target: "zinder::projector",
         event = "wallet_projection_construction_complete",
@@ -931,10 +931,9 @@ fn state_bundle_status(error: &StateBundleError) -> tonic::Status {
     tonic::Status::failed_precondition(error.to_string())
 }
 
-async fn open_resumable_wallet(
+fn open_resumable_wallet(
     config: &config::ProjectorConfig,
     canonical_reorg_policy: CanonicalReorgPolicy,
-    cancel: &CancellationToken,
 ) -> Result<Option<RocksDbWalletFollowingStore>, ProjectorError> {
     if !config.wallet_path.exists() {
         return Ok(None);
@@ -946,9 +945,8 @@ async fn open_resumable_wallet(
     ) {
         Ok(mut wallet) => {
             raise_wallet_reorg_depth(&mut wallet, canonical_reorg_policy)?;
-            Ok(Some(
-                warm_wallet_if_configured(wallet, config, cancel).await?,
-            ))
+            warm_wallet_if_configured(&wallet, config);
+            Ok(Some(wallet))
         }
         Err(zinder_wallet_rocksdb::RocksDbWalletError::StoreNotReady { .. }) => {
             RocksDbWalletBuildStore::open(
@@ -974,29 +972,19 @@ const WALLET_TABLE_WARM_THREADS: usize = 8;
 /// Opens every table reader of `wallet` once when
 /// `projector.follow.warm_wallet_table_readers` is set, so the first
 /// transitions after a start find their index and filter blocks cached.
-///
-/// It runs on the blocking pool right after the wallet opens, before
-/// following starts, and stops between files once `cancel` fires.
-async fn warm_wallet_if_configured(
-    wallet: RocksDbWalletFollowingStore,
+fn warm_wallet_if_configured(
+    wallet: &RocksDbWalletFollowingStore,
     config: &config::ProjectorConfig,
-    cancel: &CancellationToken,
-) -> Result<RocksDbWalletFollowingStore, ProjectorError> {
+) {
     if !config.follow.warm_wallet_table_readers {
-        return Ok(wallet);
+        return;
     }
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .clamp(1, WALLET_TABLE_WARM_THREADS);
-    let cancel = cancel.clone();
-    let (wallet, report) = tokio::task::spawn_blocking(move || {
-        let report = wallet.warm_table_readers(
-            std::num::NonZeroUsize::new(threads).unwrap_or(std::num::NonZeroUsize::MIN),
-            &|| cancel.is_cancelled(),
-        );
-        (wallet, report)
-    })
-    .await?;
+    let report = wallet.warm_table_readers(
+        std::num::NonZeroUsize::new(threads).unwrap_or(std::num::NonZeroUsize::MIN),
+    );
     tracing::info!(
         target: "zinder::projector",
         event = "wallet_table_readers_warmed",
@@ -1005,7 +993,6 @@ async fn warm_wallet_if_configured(
         elapsed_seconds = report.elapsed.as_secs_f64(),
         "opened the wallet's table readers so their index and filter blocks are cached"
     );
-    Ok(wallet)
 }
 
 /// Binds a resumed wallet's undo depth to the canonical effective window,
