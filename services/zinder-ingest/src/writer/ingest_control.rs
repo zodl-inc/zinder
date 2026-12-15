@@ -170,15 +170,9 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         _request: Request<WalletProjectionFencesRequest>,
     ) -> Result<Response<Self::WalletProjectionFencesStream>, Status> {
         // The watch yields the fence held now, then each newer one, and
-        // coalesces fences reported faster than the client reads. The stream
-        // ends once the canonical owner stops, so an open subscription never
-        // holds up the writer's shutdown.
-        let canonical = self.canonical.clone();
+        // coalesces fences reported faster than the client reads.
         let fences = WatchStream::new(self.canonical.subscribe_wallet_projection_fences())
             .filter_map(|fence| fence.map(Ok));
-        let fences = futures_util::StreamExt::take_until(fences, async move {
-            canonical.owner_stopped().await;
-        });
         Ok(Response::new(Box::pin(fences)))
     }
 
@@ -2792,11 +2786,7 @@ mod tests {
                 .map(|status| status.code()),
             Some(Code::InvalidArgument)
         );
-        // Once the canonical owner stops, every open stream ends.
-        fixture.command_task.abort();
-        let ended = tokio::time::timeout(Duration::from_secs(10), early.message()).await?;
-        assert_eq!(ended?, None, "the stream must end with its owner");
-        drop(late);
+        drop((early, late));
         fixture.shutdown().await
     }
 
