@@ -987,14 +987,10 @@ impl ForwardedReadLimit {
     /// Starts reading the serialized bytes of `transaction_id` from `node`
     /// before the caller knows where the served chain mines it.
     ///
-    /// Returns `None`, and reads nothing, when bytes of that transaction are
-    /// already cached under any digest, a fetch of them is running, or another
-    /// early read of them is in progress. Otherwise the read waits for a
-    /// `kind` node-call slot until `deadline`, holds it only while its one
-    /// call runs, and counts a rate-limited reply like any node call. Its
-    /// bytes are unverified: only [`Self::mined_transaction_bytes_after_prefetch`]
-    /// serves them, once they match the committed digest. Dropping the
-    /// prefetch cancels the read.
+    /// The read waits for a `kind` node-call slot until `deadline` and holds
+    /// it only while its one call runs. Its bytes are unverified: only
+    /// [`Self::mined_transaction_bytes_after_prefetch`] serves them, once they
+    /// match the committed digest. Dropping the prefetch cancels the read.
     #[must_use]
     pub fn prefetch_transaction_bytes(
         &self,
@@ -1002,27 +998,19 @@ impl ForwardedReadLimit {
         transaction_id: zinder_core::TransactionId,
         kind: ForwardedReadKind,
         deadline: Instant,
-    ) -> Option<TransactionBytesPrefetch> {
-        let claim = self.inner.transactions.claim_prefetch(transaction_id)?;
+    ) -> TransactionBytesPrefetch {
         let limit = self.clone();
         let node = node.clone();
-        Some(TransactionBytesPrefetch {
+        TransactionBytesPrefetch {
             kind,
             deadline,
             read: tokio::spawn(async move {
-                let _claim = claim;
-                limit
-                    .node_call(
-                        kind,
-                        deadline,
-                        node.fetch_raw_transaction_bytes(transaction_id),
-                    )
-                    .await
-                    .ok()?
-                    .ok()
-                    .flatten()
+                let slot = limit.node_call_slot(kind, deadline).await.ok()?;
+                let outcome = node.fetch_raw_transaction_bytes(transaction_id).await;
+                drop(slot);
+                outcome.ok().flatten()
             }),
-        })
+        }
     }
 
     /// Returns [`Self::mined_transaction_bytes`] of `mined` for the kind and
@@ -1030,11 +1018,9 @@ impl ForwardedReadLimit {
     /// they match the digest ingest committed.
     ///
     /// Cached bytes, or a fetch of that kind already running for `mined`, are
-    /// used as before, and `prefetch` is then cancelled. While the early read
-    /// runs, verified bytes another lookup caches for `mined` are served at
-    /// once and cancel it. Prefetched bytes that fail, are absent, or differ
-    /// from the digest are dropped, and the verified fetch runs as it would
-    /// without them.
+    /// used as before, and `prefetch` is then cancelled. Prefetched bytes that
+    /// fail, are absent, or differ from the digest are dropped, and the
+    /// verified fetch runs as it would without them.
     ///
     /// # Errors
     ///
@@ -1050,7 +1036,7 @@ impl ForwardedReadLimit {
             let limit = self.clone();
             let node = node.clone();
             async move {
-                if let Some(bytes) = limit.prefetched_or_cached(&mined, prefetch).await {
+                if let Some(bytes) = prefetch.matching(&mined).await {
                     return Ok(bytes);
                 }
                 limit.fetch_verified(&node, mined, kind, deadline).await
@@ -1060,29 +1046,6 @@ impl ForwardedReadLimit {
             transaction_bytes::Lookup::Fetch(fetch) => fetch,
         };
         fetch.await
-    }
-
-    /// Waits for `prefetch`'s bytes that match `mined`, or for verified bytes
-    /// of `mined` another lookup caches first, which cancel the prefetch.
-    async fn prefetched_or_cached(
-        &self,
-        mined: &MinedTransactionDigest,
-        prefetch: TransactionBytesPrefetch,
-    ) -> Option<Arc<[u8]>> {
-        let read = prefetch.matching(mined);
-        tokio::pin!(read);
-        loop {
-            let notified = self.inner.transactions.cache_populated().notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(bytes) = self.inner.transactions.cached_without_metric(mined) {
-                return Some(bytes);
-            }
-            tokio::select! {
-                bytes = &mut read => return bytes,
-                () = &mut notified => {}
-            }
-        }
     }
 
     async fn fetch_verified(
