@@ -674,10 +674,11 @@ async fn the_tip_block_and_its_checkpoint_are_read_together()
     Ok(())
 }
 
-/// A tip that moved between the tip read and the block read leaves the
-/// checkpoint read beside the block unused: the node refuses it for the hash
-/// it no longer serves, and the follower reads the checkpoint of the block it
-/// read instead, then appends that block.
+/// A tip that moved before the block read leaves the tip's checkpoint unused.
+///
+/// The node refuses that checkpoint read for the hash it no longer serves,
+/// and the follower reads the checkpoint of the block it read instead, then
+/// appends that block.
 #[tokio::test]
 async fn a_tip_that_moved_before_the_block_read_appends_with_the_blocks_own_checkpoint()
 -> Result<(), Box<dyn std::error::Error>> {
