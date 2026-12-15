@@ -1152,9 +1152,7 @@ fn resolve_postgres_secondary_timing(
     )?;
     let canonical_rocksdb_budget =
         resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb.clone())?;
-    let recent_block_warm_blocks = section.resolve_recent_block_warm_blocks()?;
     Ok(ResolvedCanonicalSecondaryStorage {
-        recent_block_warm_blocks,
         data_dir: None,
         path: PathBuf::new(),
         secondary_path: PathBuf::new(),

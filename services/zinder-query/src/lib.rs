@@ -47,7 +47,6 @@ mod ordered_transactions;
 pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarget};
 mod early_canonical_publication;
 mod postgres_serving_readers;
-mod recent_block_warm;
 mod rocksdb_serving_readers;
 pub mod runtime;
 mod served_canonical_reader;
@@ -96,7 +95,6 @@ pub use postgres_serving_readers::{
     PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
     map_postgres_store_error,
 };
-pub use recent_block_warm::spawn_recent_block_warm;
 pub use rocksdb_serving_readers::{
     MinedTransactionDigest, RocksDbCanonicalReader, RocksDbLockedCanonicalReader,
     RocksDbWalletReader, map_canonical_store_error,
