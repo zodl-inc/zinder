@@ -1596,15 +1596,8 @@ where
         .await;
     }
     let settled_tip = next_append_settled_tip(store, &anchor, next_height)?;
-    let (source_block, tip_checkpoint) = fetch_next_block_and_tip_checkpoint(
-        source,
-        config,
-        cancel,
-        observed_tip,
-        next_height,
-        network_upgrade_activations.as_ref(),
-    )
-    .await?;
+    let (source_block, tip_checkpoint) =
+        fetch_next_block_and_tip_checkpoint(follower, observed_tip, next_height).await?;
     if source_block.parent_hash != local_tip.hash {
         metrics::counter!("zinder_ingest_canonical_fork_trigger_block_reads_total").increment(1);
         return prepare_replacement_iteration(
@@ -2483,16 +2476,14 @@ fn live_subtree_root_ranges(
 /// caller then reads the checkpoint of the block it read, as it does for any
 /// height below the tip.
 async fn fetch_next_block_and_tip_checkpoint<Source>(
-    source: &Source,
-    config: &CanonicalFollowConfig,
-    cancel: &CancellationToken,
+    follower: &CanonicalFollower<'_, Source>,
     observed_tip: BlockId,
     next_height: BlockHeight,
-    network_upgrade_activations: &NetworkUpgradeActivations,
 ) -> Result<(SourceBlock, Option<CommitmentTreeCheckpoint>), CanonicalFollowError>
 where
-    Source: NodeSource + ?Sized,
+    Source: NodeSource,
 {
+    let (source, config, cancel) = (follower.source, &follower.config, follower.cancel);
     let block = source_request(
         config.request_timeout,
         cancel,
@@ -2504,7 +2495,10 @@ where
     let checkpoint = source_request(
         config.request_timeout,
         cancel,
-        source.fetch_chain_checkpoint_for_block(observed_tip, network_upgrade_activations),
+        source.fetch_chain_checkpoint_for_block(
+            observed_tip,
+            follower.network_upgrade_activations.as_ref(),
+        ),
     );
     let (block, checkpoint) = tokio::join!(block, checkpoint);
     Ok((block?, checkpoint.ok()))

@@ -2760,11 +2760,15 @@ async fn append_sibling_after_one_recovery<Source: NodeSource>(
         "{}",
         outage.last_reason
     );
+    // The tip's checkpoint, read beside its block, answers for the branch the
+    // node switched to and is dropped; the block's own checkpoint read then
+    // finds the changed view.
     assert_eq!(
         source.calls(),
         vec![
             SourceCall::Tip,
             SourceCall::Block(BlockHeight::new(3)),
+            SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Tip,
             SourceCall::Block(BlockHeight::new(3)),
@@ -2848,9 +2852,12 @@ async fn best_chain_switch_during_replacement_reobserves_and_replaces_with_the_n
         "{}",
         outage.last_reason
     );
+    // The tip's checkpoint is read beside the tip block, before the block
+    // shows that the local chain must be replaced.
     let discovery_through_first_tree_state = [
         SourceCall::Tip,
         SourceCall::Block(BlockHeight::new(4)),
+        SourceCall::Checkpoint(BlockHeight::new(4)),
         SourceCall::Block(BlockHeight::new(3)),
         SourceCall::Block(BlockHeight::new(2)),
         SourceCall::Checkpoint(BlockHeight::new(3)),
@@ -3165,6 +3172,7 @@ async fn best_chain_switch_before_a_replacement_subtree_root_read_replaces_with_
     let attempt = [
         SourceCall::Tip,
         SourceCall::Block(fork_tip),
+        SourceCall::Checkpoint(fork_tip),
         SourceCall::Block(SUBTREE_COMPLETION_HEIGHT),
         SourceCall::Checkpoint(SUBTREE_COMPLETION_HEIGHT),
         SourceCall::Subtree(orchard_subtree_zero()),
