@@ -132,9 +132,6 @@ pub struct ProjectorFollowConfig {
     /// How often a caught-up projector checks the writer for a new commit,
     /// and how long it waits before it converges on the writer again.
     pub poll_interval: Duration,
-    /// Whether opening a READY wallet first opens every table reader once,
-    /// so its index and filter blocks are cached before following starts.
-    pub warm_wallet_table_readers: bool,
     /// Internal retention-lease TTL kept while following is parked on a refused transition.
     pub(crate) parked_retention_lease_duration: Duration,
 }
@@ -529,7 +526,6 @@ pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, Project
                     config.follow.max_transition_logical_bytes.get(),
                 ),
                 poll_interval_ms: Some(duration_millis(config.follow.poll_interval)),
-                warm_wallet_table_readers: Some(config.follow.warm_wallet_table_readers),
             },
         },
         ingest_control: IngestControlSection::from_reader(&ResolvedIngestControlReader {
@@ -732,7 +728,6 @@ fn resolve_follow_config(
     Ok(ProjectorFollowConfig {
         max_transition_logical_bytes,
         poll_interval: Duration::from_millis(poll_interval_ms),
-        warm_wallet_table_readers: raw.warm_wallet_table_readers.unwrap_or(false),
         parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
     })
 }
@@ -955,7 +950,6 @@ mod tests {
         let resolved = resolve_follow_config(&ProjectorFollowSection {
             max_transition_logical_bytes: Some(DEFAULT_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES),
             poll_interval_ms: None,
-            warm_wallet_table_readers: None,
         })?;
 
         assert_eq!(
@@ -972,7 +966,6 @@ mod tests {
         let configured = resolve_follow_config(&ProjectorFollowSection {
             max_transition_logical_bytes: None,
             poll_interval_ms: Some(50),
-            warm_wallet_table_readers: None,
         })?;
 
         assert_eq!(default.poll_interval, Duration::from_millis(250));
@@ -985,7 +978,6 @@ mod tests {
         let refused = resolve_follow_config(&ProjectorFollowSection {
             max_transition_logical_bytes: None,
             poll_interval_ms: Some(0),
-            warm_wallet_table_readers: None,
         });
 
         assert!(refused.is_err_and(|error| {
@@ -1051,20 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn wallet_table_warm_up_is_off_unless_configured() -> Result<(), zinder_runtime::ConfigError> {
-        let default = resolve_follow_config(&ProjectorFollowSection::default())?;
-        let configured = resolve_follow_config(&ProjectorFollowSection {
-            max_transition_logical_bytes: None,
-            poll_interval_ms: None,
-            warm_wallet_table_readers: Some(true),
-        })?;
-
-        assert!(!default.warm_wallet_table_readers);
-        assert!(configured.warm_wallet_table_readers);
-        Ok(())
-    }
-
-    #[test]
     fn follow_transition_budget_refuses_the_unbounded_single_host_value() {
         assert!(
             resolve_follow_config(&ProjectorFollowSection {
@@ -1072,7 +1050,6 @@ mod tests {
                     MAX_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES.saturating_add(1),
                 ),
                 poll_interval_ms: None,
-                warm_wallet_table_readers: None,
             })
             .is_err()
         );
