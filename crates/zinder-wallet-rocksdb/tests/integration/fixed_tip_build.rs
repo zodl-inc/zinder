@@ -646,7 +646,10 @@ fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_withou
     // The build's cold validation scans across addresses and the reads below
     // stay inside one; both answer as the unfiltered contract test expects.
     assert_store(&outcome, &fixture)?;
+    // The public page reads for an address the files do not hold are
+    // answered by the prefix filters, without reading a data block.
     let absent = address_between(fixture.address_a, fixture.address_b);
+    let before = page_read_tickers(&outcome.store);
     assert_eq!(
         collect_address_unspent_outputs(&outcome.store, absent, NonZeroU16::MIN)?.len(),
         0
@@ -655,9 +658,21 @@ fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_withou
         collect_address_transaction_history(&outcome.store, absent, NonZeroU16::MIN)?.len(),
         0
     );
+    let after = page_read_tickers(&outcome.store);
+    assert!(
+        after.filtered >= before.filtered + 2,
+        "both page reads must skip files by prefix: {before:?} -> {after:?}"
+    );
+    assert_eq!(
+        after.data_blocks, before.data_blocks,
+        "no data block may be read"
+    );
     drop(outcome.store);
 
-    assert!(address_seek_skips_files_by_prefix(&wallet_path, absent)?);
+    assert!(address_seek_checks_prefix_filters(
+        &wallet_path,
+        fixture.address_a
+    )?);
     Ok(())
 }
 
@@ -686,18 +701,24 @@ fn address_between(first: TransparentLockHash, second: TransparentLockHash) -> T
     TransparentLockHash::from_bytes(bytes)
 }
 
-/// Seeks the unspent-by-address family of the wallet at `wallet_path` for
-/// `absent`, an address it holds no key of, and reports whether any file's
-/// prefix filter let the seek skip that file.
-fn address_seek_skips_files_by_prefix(
+/// Reports whether seeking `address` in the wallet consulted a prefix filter.
+///
+/// The seek reads the unspent-by-address family of the wallet at
+/// `wallet_path` for `address`, which it holds. `RocksDB` consults a file's
+/// prefix filter only in files built with the same prefix extractor.
+fn address_seek_checks_prefix_filters(
     wallet_path: &std::path::Path,
-    absent: TransparentLockHash,
+    address: TransparentLockHash,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let mut options = rust_rocksdb::Options::default();
     options.enable_statistics();
     let families = rust_rocksdb::DB::list_cf(&options, wallet_path)?;
+    let cache = rust_rocksdb::Cache::new_lru_cache(8 * 1024 * 1024);
     let descriptors = families.iter().map(|name| {
         let mut family_options = rust_rocksdb::Options::default();
+        family_options.set_block_based_table_factory(
+            &zinder_store::build_point_lookup_block_based_table_factory(&cache),
+        );
         if name.starts_with("transparent_unspent_output_by_address")
             || name.starts_with("transparent_address_transaction")
         {
@@ -713,16 +734,27 @@ fn address_seek_skips_files_by_prefix(
         .ok_or("the address family is absent")?;
     let mut read_options = rust_rocksdb::ReadOptions::default();
     read_options.set_prefix_same_as_start(true);
-    let seek_key = WalletAddressUnspentOutputKey::first_at_or_after(absent, BlockHeight::new(0));
+    let seek_key = WalletAddressUnspentOutputKey::first_at_or_after(address, BlockHeight::new(0));
     let mut iterator = wallet.raw_iterator_cf_opt(&family, read_options);
     iterator.seek(seek_key.as_bytes());
     assert!(
-        !iterator
+        iterator
             .key()
-            .is_some_and(|key| key.starts_with(&absent.as_bytes()))
+            .is_some_and(|key| key.starts_with(&address.as_bytes()))
     );
     iterator.status()?;
-    Ok(options.get_ticker_count(rust_rocksdb::statistics::Ticker::BloomFilterPrefixUseful) > 0)
+    // An iterator seek counts each consulted file filter as a match or a
+    // skip, per level kind.
+    let consulted = [
+        rust_rocksdb::statistics::Ticker::LastLevelSeekFiltered,
+        rust_rocksdb::statistics::Ticker::LastLevelSeekFilterMatch,
+        rust_rocksdb::statistics::Ticker::NonLastLevelSeekFiltered,
+        rust_rocksdb::statistics::Ticker::NonLastLevelSeekFilterMatch,
+    ]
+    .into_iter()
+    .map(|ticker| options.get_ticker_count(ticker))
+    .sum::<u64>();
+    Ok(consulted > 0)
 }
 
 fn compact_address_families_without_prefix_filters(
