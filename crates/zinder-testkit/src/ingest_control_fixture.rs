@@ -10,11 +10,7 @@ use std::{
 
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio_stream::{
-    Stream, StreamExt as _,
-    wrappers::{TcpListenerStream, WatchStream},
-};
+use tokio_stream::{Stream, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, transport::Server};
 use zinder_core::{MempoolEntry, Network, wire::encode_zinder_native_chain_name};
@@ -26,10 +22,8 @@ use zinder_proto::{
     },
     v1::{
         ingest::{
-            MempoolTransactionRequest, ReportWalletProjectionFenceRequest,
-            ReportWalletProjectionFenceResponse, ServerInfoRequest, ServerInfoResponse,
-            WalletProjectionFence, WalletProjectionFencesRequest, WriterPhase, WriterStatusRequest,
-            WriterStatusResponse,
+            MempoolTransactionRequest, ServerInfoRequest, ServerInfoResponse, WriterPhase,
+            WriterStatusRequest, WriterStatusResponse,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
         ops, wallet,
@@ -40,8 +34,6 @@ type VisibleChainEventsStream =
     Pin<Box<dyn Stream<Item = Result<wallet::ChainEventEnvelope, Status>> + Send>>;
 type MempoolEventsStream =
     Pin<Box<dyn Stream<Item = Result<wallet::MempoolEventEnvelope, Status>> + Send>>;
-type WalletProjectionFencesStream =
-    Pin<Box<dyn Stream<Item = Result<WalletProjectionFence, Status>> + Send>>;
 
 /// Running ingest-control endpoint with the structural contract required by wallet queries.
 pub struct IngestControlFixture {
@@ -139,40 +131,6 @@ impl IngestControlFixture {
         self.service.set_writer_phase(phase);
     }
 
-    /// Reports `fence` as a projector would, waking every
-    /// `WalletProjectionFences` stream.
-    pub fn report_wallet_projection_fence(&self, fence: WalletProjectionFence) {
-        self.service
-            .wallet_projection_fences
-            .send_replace(Some(fence));
-    }
-
-    /// The latest fence a client reported through
-    /// `ReportWalletProjectionFence`, or set with
-    /// [`Self::report_wallet_projection_fence`].
-    #[must_use]
-    pub fn reported_wallet_projection_fence(&self) -> Option<WalletProjectionFence> {
-        *self.service.wallet_projection_fences.borrow()
-    }
-
-    /// Returns a future that resolves with the next fence a client or the
-    /// test reports after this call, which subscribes at once.
-    pub fn next_reported_wallet_projection_fence(
-        &self,
-    ) -> impl std::future::Future<Output = eyre::Result<WalletProjectionFence>> + Send + 'static
-    {
-        let mut fences = self.service.wallet_projection_fences.subscribe();
-        async move {
-            loop {
-                fences.changed().await?;
-                let fence = *fences.borrow_and_update();
-                if let Some(fence) = fence {
-                    return Ok(fence);
-                }
-            }
-        }
-    }
-
     /// Stops the fixture and waits for its server task.
     pub async fn shutdown(mut self) -> eyre::Result<()> {
         self.cancel.cancel();
@@ -201,7 +159,6 @@ pub struct IngestControlFixtureService {
     reorg_window_exceeded: Arc<Mutex<Option<ops::ReorgWindowExceededDetail>>>,
     upstream_not_ready: Arc<Mutex<Option<ops::UpstreamNotReadyDetail>>>,
     writer_phase: Arc<Mutex<WriterPhase>>,
-    wallet_projection_fences: Arc<watch::Sender<Option<WalletProjectionFence>>>,
 }
 
 impl IngestControlFixtureService {
@@ -220,7 +177,6 @@ impl IngestControlFixtureService {
             reorg_window_exceeded: Arc::new(Mutex::new(None)),
             upstream_not_ready: Arc::new(Mutex::new(None)),
             writer_phase: Arc::new(Mutex::new(WriterPhase::FollowingTip)),
-            wallet_projection_fences: Arc::new(watch::Sender::new(None)),
         }
     }
 
@@ -287,28 +243,6 @@ impl IngestControlFixtureService {
 impl IngestControl for IngestControlFixtureService {
     type VisibleChainEventsStream = VisibleChainEventsStream;
     type MempoolEventsStream = MempoolEventsStream;
-    type WalletProjectionFencesStream = WalletProjectionFencesStream;
-
-    async fn report_wallet_projection_fence(
-        &self,
-        request: Request<ReportWalletProjectionFenceRequest>,
-    ) -> Result<Response<ReportWalletProjectionFenceResponse>, Status> {
-        let fence = request
-            .into_inner()
-            .fence
-            .ok_or_else(|| Status::invalid_argument("fence is required"))?;
-        self.wallet_projection_fences.send_replace(Some(fence));
-        Ok(Response::new(ReportWalletProjectionFenceResponse {}))
-    }
-
-    async fn wallet_projection_fences(
-        &self,
-        _request: Request<WalletProjectionFencesRequest>,
-    ) -> Result<Response<Self::WalletProjectionFencesStream>, Status> {
-        let fences = WatchStream::new(self.wallet_projection_fences.subscribe())
-            .filter_map(|fence| fence.map(Ok));
-        Ok(Response::new(Box::pin(fences)))
-    }
 
     async fn server_info(
         &self,

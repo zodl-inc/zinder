@@ -501,7 +501,6 @@ async fn run_continuous_wallet_following(
             .value(),
     );
     let visibility = ChainTipVisibilityStage::ProjectorApplied.observe_from_now();
-    let fence_reports = canonical_control.spawn_wallet_projection_fence_reports(&cancel);
     loop {
         control.require_running(&cancel)?;
         if cancel.is_cancelled() {
@@ -611,9 +610,6 @@ async fn run_continuous_wallet_following(
                     source.source_position().chain_epoch_id,
                     applied.committed_at,
                 );
-                // Readers can see the transition now, so tell the writer,
-                // which wakes them on it.
-                fence_reports.report(canonical_writer_control::wallet_projection_fence(source));
                 // Readers can already see the transition; its log sync waits
                 // until it is recorded, and before the retention lease that
                 // protects its events is released.
